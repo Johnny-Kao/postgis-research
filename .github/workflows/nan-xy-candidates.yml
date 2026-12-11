@@ -62,9 +62,28 @@ jobs:
         working-directory: upstream
         run: |
           sudo -u postgres createuser -s "$USER"
-          # The upstream top-level target includes the required staged-install.
-          # Calling regress/check directly skips this prerequisite.
-          make check-regress > ../regression.log 2>&1 || { tail -150 ../regression.log; exit 1; }
+          # Test the installed extension using the upstream packaged-extension target.
+          # This includes staged-install and the packaged self-upgrade suite.
+          make installcheck-base > ../regression.log 2>&1 || {
+            tail -150 ../regression.log
+            shopt -s nullglob
+            for log in /tmp/pgis_reg*/regress_log.tmp; do
+              printf '\n--- %s ---\n' "$log"
+              tail -100 "$log"
+            done
+            sudo tail -100 /var/log/postgresql/postgresql-16-main.log || true
+            exit 1
+          }
+      - name: Preserve regression diagnostics
+        if: always()
+        run: |
+          mkdir -p regression-diagnostics
+          shopt -s nullglob
+          for dir in /tmp/pgis_reg*; do
+            if [[ -d "$dir" ]]; then cp -a "$dir" regression-diagnostics/; fi
+          done
+          sudo cp /var/log/postgresql/postgresql-16-main.log regression-diagnostics/postgresql.log || true
+          sudo chown -R "$USER" regression-diagnostics
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -77,4 +96,5 @@ jobs:
             matrix.log
             edges.log
             regression.log
+            regression-diagnostics/
           if-no-files-found: warn
