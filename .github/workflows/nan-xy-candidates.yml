@@ -22,7 +22,7 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y build-essential autoconf automake libtool pkg-config postgresql-16 postgresql-server-dev-16 libgeos-dev libproj-dev libxml2-dev libjson-c-dev libprotobuf-c-dev protobuf-c-compiler libpcre2-dev gettext xsltproc docbook-xsl
+          sudo apt-get install -y build-essential autoconf automake libtool pkg-config postgresql-16 postgresql-server-dev-16 clang-19 llvm-19 libgeos-dev libproj-dev libxml2-dev libjson-c-dev libprotobuf-c-dev protobuf-c-compiler libpcre2-dev gettext xsltproc docbook-xsl
       - name: Fetch pinned source
         run: |
           git init upstream

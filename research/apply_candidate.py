@@ -16,9 +16,10 @@ assert body.count("a->ifac * z") == 1
 if variant == "zero-elision":
     # All XYZ/XY terms: eliminate structurally absent dependencies.
     body, count = re.subn(r"a->(\w+) \* ([xyz])", r"(a->\1 == 0.0 ? 0.0 : a->\1 * \2)", body)
-    # 2D path uses pt->x/y rather than local x/y.
+    # Both pinned versions use local x/y in the 2D path as well.
+    # Accept the alternate pt->x/y spelling only if the total still matches.
     body, count2 = re.subn(r"a->(\w+) \* (pt->[xy])", r"(a->\1 == 0.0 ? 0.0 : a->\1 * \2)", body)
-    assert count == 9 and count2 == 4, (count,count2)
+    assert count + count2 == 13, (count, count2)
 elif variant == "nan-z-only":
     # Preserve finite and infinite arithmetic; only isolate unknown Z in XY.
     for c in ("cfac", "ffac"):
