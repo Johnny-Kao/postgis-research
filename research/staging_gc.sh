@@ -7,17 +7,17 @@ root="$PWD"
 mkdir -p results/modules results/red-regress results/green-regress
 git init upstream
 git -C upstream remote add origin https://github.com/Johnny-Kao/postgis.git
-git -C upstream fetch --depth=3 origin "$head"
+git -C upstream fetch --depth=4 origin "$head"
 git -C upstream checkout --detach FETCH_HEAD
 test "$(git -C upstream rev-parse HEAD)" = "$head"
 git -C upstream merge-base --is-ancestor "$base" "$head"
-test "$(git -C upstream rev-list --count "$base..$head")" -eq 2
+test "$(git -C upstream rev-list --count "$base..$head")" -eq 3
 git -C upstream diff --check "$base..$head"
 git -C upstream diff "$base..$head" > results/staging.patch
 git -C upstream diff --name-only "$base..$head" > results/changed-files.txt
 python3 - <<'PY'
 from pathlib import Path
-expected = {"NEWS", "doc/credits.xml", "liblwgeom/ptarray.c", "regress/core/affine.sql", "regress/core/affine_expected"}
+expected = {"doc/credits.xml", "liblwgeom/ptarray.c", "regress/core/affine.sql", "regress/core/affine_expected"}
 assert set(Path("results/changed-files.txt").read_text().splitlines()) == expected
 print("Exact staging changed-file allowlist: PASS")
 PY

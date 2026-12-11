@@ -7,7 +7,7 @@ permissions:
   contents: read
 env:
   BASE: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
-  STAGING: fd71fb2b77a8bcd596e60a57dc79873f30ab91ee
+  STAGING: 47b38146a01db2cf549c62ac3e2a14837c16a014
 jobs:
   paired:
     name: PG16 / exact-head RED GREEN and paired timing
@@ -45,7 +45,7 @@ jobs:
         with:
           repository: Johnny-Kao/postgis
           ref: ${{ env.STAGING }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact head
         run: |
@@ -83,7 +83,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$STAGING"
           git merge-base --is-ancestor "$BASE" "$STAGING"
-          test "$(git rev-list --count "$BASE..$STAGING")" -eq 2
+          test "$(git rev-list --count "$BASE..$STAGING")" -eq 3
           git diff --check "$BASE..$STAGING"
           git diff --stat "$BASE..$STAGING"
           git log --format='%h %an | %s' "$BASE..$STAGING"
@@ -93,7 +93,7 @@ jobs:
               return subprocess.check_output(["git", *args], text=True)
           import os
           base, head = os.environ["BASE"], os.environ["STAGING"]
-          expected = {"NEWS", "doc/credits.xml", "liblwgeom/ptarray.c", "regress/core/affine.sql", "regress/core/affine_expected"}
+          expected = {"doc/credits.xml", "liblwgeom/ptarray.c", "regress/core/affine.sql", "regress/core/affine_expected"}
           assert set(git("diff", "--name-only", base, head).splitlines()) == expected
           original = git("show", base + ":liblwgeom/ptarray.c")
           actual = git("show", head + ":liblwgeom/ptarray.c")
