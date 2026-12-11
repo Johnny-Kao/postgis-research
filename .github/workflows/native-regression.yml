@@ -1,0 +1,42 @@
+name: PostGIS native regression
+on:
+  push:
+    branches: ['research/topology-memory-ownership']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/postgis
+          ref: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
+          persist-credentials: false
+      - name: Install compiler and dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-server-dev-16 libgmp-dev
+          clang-18 --version
+          test -f "$(clang-18 -print-resource-dir)/include/sanitizer/allocator_interface.h"
+          test "$(git rev-parse HEAD)" = c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
+      - name: Configure
+        run: |
+          ./autogen.sh
+          ./configure CC=clang-18 --without-raster --without-protobuf --with-pgconfig=/usr/lib/postgresql/16/bin/pg_config CFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined" LDFLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: make -j2 -C liblwgeom
+      - name: Run existing unit suite
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          # Leak accounting is a separate existing Valgrind gate.
+          # Do not publish raw sanitizer diagnostics on a public runner.
+          if make -C liblwgeom check > "$RUNNER_TEMP/native-regression.log" 2>&1; then
+            echo "Native regression exit: 0"
+          else
+            echo "::error::Native regression did not complete successfully; detailed diagnostics withheld."
+            exit 1
+          fi
