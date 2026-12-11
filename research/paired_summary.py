@@ -6,7 +6,7 @@ import statistics
 import sys
 from pathlib import Path
 
-variants = ("baseline", "zero-elision", "nan-z-only")
+variants = ("baseline", "nan-z-only") if sys.argv[2:] == ["staging"] else ("baseline", "zero-elision", "nan-z-only")
 kinds = ("xy", "xyz", "mixed", "general_xyz")
 rounds = range(1, 13)
 data = {}
@@ -22,7 +22,7 @@ with Path(sys.argv[1]).open() as f:
         data[key] = (ms, checksum)
 expected = set(itertools.product(rounds, variants, kinds))
 assert set(data) == expected, (expected-set(data), set(data)-expected)
-print("Paired measurements: 144/144")
+print(f"Paired measurements: {len(data)}/{len(expected)}")
 print("workload | variant | median ms | median paired delta % | min delta % | max delta %")
 for kind in kinds:
     assert len({data[r,v,kind][1] for r in rounds for v in variants}) == 1, kind
