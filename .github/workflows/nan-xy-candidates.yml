@@ -62,7 +62,9 @@ jobs:
         working-directory: upstream
         run: |
           sudo -u postgres createuser -s "$USER"
-          make -C regress check > ../regression.log 2>&1 || { tail -150 ../regression.log; exit 1; }
+          # The upstream top-level target includes the required staged-install.
+          # Calling regress/check directly skips this prerequisite.
+          make check-regress > ../regression.log 2>&1 || { tail -150 ../regression.log; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
