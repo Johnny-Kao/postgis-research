@@ -1,0 +1,60 @@
+name: PostGIS PG18 native failure differential
+on:
+  push:
+    branches: ['validation/staging-nan-xy-native-diff']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    name: PG18 / ${{ matrix.variant.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - {name: baseline, sha: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce}
+          - {name: staging, sha: 47b38146a01db2cf549c62ac3e2a14837c16a014}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/postgis
+          ref: ${{ matrix.variant.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify checkout and build against original immutable image
+        env:
+          EXPECTED: ${{ matrix.variant.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
+          docker pull "$image"
+          docker image inspect "$image" --format '{{index .RepoDigests 0}}'
+          printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
+          docker build --pull=false -t postgis-native-diff .
+      - name: Original native test and explicitly separate continuation
+        run: |
+          set -euo pipefail
+          docker run --rm --name postgis-native-diff -e RUNTESTFLAGS=-v postgis-native-diff bash -c '
+            set +e
+            set -o pipefail
+            bash ci/github/run_tests.sh 2>&1 | tee /tmp/original-native.log
+            native_status=${PIPESTATUS[0]}
+            printf "\nORIGINAL_NATIVE_EXIT=%s\n" "$native_status"
+            if test "$native_status" -eq 0; then exit 0; fi
+            grep -q "Run Summary:" /tmp/original-native.log || exit "$native_status"
+            grep -Eq "ERROR SUMMARY: [1-9][0-9]* errors" /tmp/original-native.log || exit "$native_status"
+            printf "\n=== Separate continuation: native tests without Valgrind; original failure remains recorded ===\n"
+            env -u CUNIT_WITH_VALGRIND -u CUNIT_VALGRIND_FLAGS make check RUNTESTFLAGS=--verbose
+            continuation_status=$?
+            printf "\nCONTINUATION_EXIT=%s\n" "$continuation_status"
+            exit "$native_status"
+          ' 2>&1 | tee native-diff.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-diff-${{ matrix.variant.name }}
+          path: native-diff.log
+          if-no-files-found: warn
