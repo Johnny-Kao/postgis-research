@@ -3,6 +3,12 @@ on:
   push:
     branches: ['research/nan-xy-candidates']
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Run baselines or all variants after baseline gate
+        type: choice
+        options: [baseline, all]
+        default: baseline
 permissions:
   contents: read
 jobs:
@@ -16,13 +22,13 @@ jobs:
         source:
           - {name: stable-3.6, sha: facc4a7e5c98ed396a2e83087c2f1e48f86a6561}
           - {name: master, sha: 90b17cd1f6beaf1e12a826636c6c0422c0d0ca5e}
-        variant: [baseline, zero-elision, nan-z-only]
+        variant: ${{ fromJSON(inputs.scope == 'all' && '["baseline","zero-elision","nan-z-only"]' || '["baseline"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y build-essential autoconf automake libtool pkg-config postgresql-16 postgresql-server-dev-16 clang-19 llvm-19 libgeos-dev libproj-dev libxml2-dev libjson-c-dev libprotobuf-c-dev protobuf-c-compiler libpcre2-dev gettext xsltproc docbook-xsl
+          sudo apt-get install -y acl build-essential autoconf automake libtool pkg-config postgresql-16 postgresql-server-dev-16 clang-19 llvm-19 libgeos-dev libproj-dev libxml2-dev libjson-c-dev libprotobuf-c-dev protobuf-c-compiler libpcre2-dev gettext xsltproc docbook-xsl
       - name: Fetch pinned source
         run: |
           git init upstream
@@ -38,14 +44,18 @@ jobs:
         run: |
           set -o pipefail
           ./autogen.sh
-          ./configure --with-pgconfig=/usr/lib/postgresql/16/bin/pg_config --without-raster --without-topology --without-sfcgal --without-address-standardizer --without-tiger 2>&1 | tee ../configure.log
-          make -j2 > ../build.log 2>&1 || { tail -100 ../build.log; exit 1; }
+          ./configure --with-pgconfig=/usr/lib/postgresql/16/bin/pg_config --without-raster --without-topology --without-sfcgal --without-address-standardizer 2>&1 | tee ../configure.log
+          make -j1 > ../build.log 2>&1 || { tail -100 ../build.log; exit 1; }
+          # Runner owns the log, while installation itself needs root.
+          # shellcheck disable=SC2024
           sudo make install > ../install.log 2>&1 || { tail -100 ../install.log; exit 1; }
       - name: Run SQL baseline and candidate checks
         run: |
           sudo pg_ctlcluster 16 main start || sudo pg_ctlcluster 16 main status
           sudo -u postgres createdb nan_research
           set +e
+          # The runner opens the input and output files deliberately.
+          # shellcheck disable=SC2024
           sudo -u postgres psql -X -d nan_research -v ON_ERROR_STOP=1 < tests/nan_xy.sql > matrix.log 2>&1
           status=$?
           set -e
@@ -56,18 +66,27 @@ jobs:
         if: success()
         run: |
           set -o pipefail
+          # The runner opens the test file deliberately.
+          # shellcheck disable=SC2024
           sudo -u postgres psql -X -d nan_research -v ON_ERROR_STOP=1 < tests/nan_xy_edges.sql 2>&1 | tee edges.log
       - name: Core upstream regression
         if: success()
         working-directory: upstream
         run: |
           sudo -u postgres createuser -s "$USER"
+          # Grant only traversal of checkout ancestors to the ephemeral database user.
+          # The staged shared library and PROJ fixtures are read by PostgreSQL, not runner.
+          for dir in "$HOME" "$(dirname "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/upstream"; do
+            sudo setfacl -m u:postgres:--x "$dir"
+          done
+          namei -l "$GITHUB_WORKSPACE/upstream/liblwgeom/ptarray.c"
+          sudo -u postgres test -r "$GITHUB_WORKSPACE/upstream/liblwgeom/ptarray.c"
           # Test the installed extension using the upstream packaged-extension target.
           # This includes staged-install and the packaged self-upgrade suite.
           make installcheck-base > ../regression.log 2>&1 || {
             tail -150 ../regression.log
             shopt -s nullglob
-            for log in /tmp/pgis_reg*/regress_log.tmp; do
+            for log in /tmp/pgis_reg*/regress_log.tmp /tmp/pgis_reg*/regress_log /tmp/pgis_reg*/test_*_diff; do
               printf '\n--- %s ---\n' "$log"
               tail -100 "$log"
             done
