@@ -1,0 +1,41 @@
+name: PostGIS NaN XY baseline
+on:
+  push:
+    branches: ['research/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  baseline:
+    name: PostgreSQL 14 / PostGIS ${{ matrix.postgis }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgis: ['3.2', '3.3', '3.4', '3.5', '3.6', '3.7']
+    services:
+      db:
+        image: postgis/postgis:14-${{ matrix.postgis }}
+        env:
+          POSTGRES_PASSWORD: research-local
+          POSTGRES_DB: postgres
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Execute baseline and controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker exec -i "${{ job.services.db.id }}" psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 < tests/nan_xy.sql 2>&1 | tee baseline.log
+      - name: Preserve results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-postgis-${{ matrix.postgis }}
+          path: baseline.log
+          if-no-files-found: warn
