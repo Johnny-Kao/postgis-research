@@ -1,7 +1,7 @@
 name: PostGIS NaN XY baseline
 on:
   push:
-    branches: ['research/**']
+    branches: ['research/nan-xy-affine']
   workflow_dispatch:
 permissions:
   contents: read

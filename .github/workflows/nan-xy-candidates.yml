@@ -1,0 +1,78 @@
+name: PostGIS NaN XY candidates
+on:
+  push:
+    branches: ['research/nan-xy-candidates']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: ${{ matrix.source.name }} / ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        source:
+          - {name: stable-3.6, sha: facc4a7e5c98ed396a2e83087c2f1e48f86a6561}
+          - {name: master, sha: 90b17cd1f6beaf1e12a826636c6c0422c0d0ca5e}
+        variant: [baseline, zero-elision, nan-z-only]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y build-essential autoconf automake libtool pkg-config postgresql-16 postgresql-server-dev-16 libgeos-dev libproj-dev libxml2-dev libjson-c-dev libprotobuf-c-dev protobuf-c-compiler libpcre2-dev gettext xsltproc docbook-xsl
+      - name: Fetch pinned source
+        run: |
+          git init upstream
+          git -C upstream remote add origin https://github.com/postgis/postgis.git
+          git -C upstream fetch --depth=1 origin "${{ matrix.source.sha }}"
+          git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream rev-parse HEAD
+          python3 research/apply_candidate.py upstream "${{ matrix.variant }}"
+          git -C upstream diff --check
+          git -C upstream diff > candidate.patch
+      - name: Build and install actual PostGIS
+        working-directory: upstream
+        run: |
+          set -o pipefail
+          ./autogen.sh
+          ./configure --with-pgconfig=/usr/lib/postgresql/16/bin/pg_config --without-raster --without-topology --without-sfcgal --without-address-standardizer --without-tiger 2>&1 | tee ../configure.log
+          make -j2 > ../build.log 2>&1 || { tail -100 ../build.log; exit 1; }
+          sudo make install > ../install.log 2>&1 || { tail -100 ../install.log; exit 1; }
+      - name: Run SQL baseline and candidate checks
+        run: |
+          sudo pg_ctlcluster 16 main start || sudo pg_ctlcluster 16 main status
+          sudo -u postgres createdb nan_research
+          set +e
+          sudo -u postgres psql -X -d nan_research -v ON_ERROR_STOP=1 < tests/nan_xy.sql > matrix.log 2>&1
+          status=$?
+          set -e
+          cat matrix.log
+          if [[ "${{ matrix.variant }}" == baseline ]]; then test "$status" -eq 3; else test "$status" -eq 0; fi
+          python3 research/check_matrix.py "${{ matrix.variant }}" matrix.log
+      - name: Edge cases and timing
+        if: success()
+        run: |
+          set -o pipefail
+          sudo -u postgres psql -X -d nan_research -v ON_ERROR_STOP=1 < tests/nan_xy_edges.sql 2>&1 | tee edges.log
+      - name: Core upstream regression
+        if: success()
+        working-directory: upstream
+        run: |
+          sudo -u postgres createuser -s "$USER"
+          make -C regress check > ../regression.log 2>&1 || { tail -150 ../regression.log; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.source.name }}-${{ matrix.variant }}
+          path: |
+            candidate.patch
+            configure.log
+            build.log
+            install.log
+            matrix.log
+            edges.log
+            regression.log
+          if-no-files-found: warn
