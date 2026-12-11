@@ -1,0 +1,37 @@
+name: PostGIS NaN XY final paired GC
+on:
+  push:
+    branches: ['research/nan-xy-final']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    name: ${{ matrix.source.name }} / paired A-B-baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        source:
+          - {name: stable-3.6, sha: facc4a7e5c98ed396a2e83087c2f1e48f86a6561}
+          - {name: master, sha: 90b17cd1f6beaf1e12a826636c6c0422c0d0ca5e}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y acl build-essential autoconf automake libtool pkg-config postgresql-16 postgresql-server-dev-16 clang-19 llvm-19 libgeos-dev libproj-dev libxml2-dev libjson-c-dev libprotobuf-c-dev protobuf-c-compiler libpcre2-dev gettext xsltproc docbook-xsl
+      - name: Build, assert, regress and benchmark on the same runner
+        run: bash research/paired_gc.sh "${{ matrix.source.sha }}"
+      - name: Preserve results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-${{ matrix.source.name }}
+          path: |
+            results/*.log
+            results/*.patch
+            results/*.txt
+            results/*.psv
+          if-no-files-found: warn
