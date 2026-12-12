@@ -1,4 +1,4 @@
-name: PostGIS backend sanitizer regression retry
+name: PostGIS PG16 sanitizer baseline comparison
 on:
   push:
     branches: ['research/topology-memory-ownership']
@@ -6,13 +6,13 @@ permissions:
   contents: read
 jobs:
   ownership:
-    name: Combined / ${{ matrix.mode }}
+    name: PG16 ASan / ${{ matrix.variant }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        mode: [native-pg16-asan-ubsan]
+        variant: [baseline, combined]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,6 +20,7 @@ jobs:
           ref: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
           persist-credentials: false
       - name: Apply reviewed combined ownership cleanup
+        if: matrix.variant == 'combined'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
@@ -75,19 +76,17 @@ jobs:
           git diff --check
           git diff --stat
       - name: Install native PostgreSQL and Clang
-        if: matrix.mode == 'native-pg16-asan-ubsan'
         run: |
           # Only Ubuntu's signed package sources are needed for this job.
           test -f /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update -qq
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends clang-18 libclang-rt-18-dev clang-19 llvm-19 build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-16 postgresql-server-dev-16 libgmp-dev libprotobuf-c-dev protobuf-c-compiler libjson-perl
       - name: Native PG16 instrumented extensions and standard regression
-        if: matrix.mode == 'native-pg16-asan-ubsan'
         run: |
           set -euo pipefail
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1
-          export UBSAN_OPTIONS=halt_on_error=1
+          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:log_path=$RUNNER_TEMP/asan"
+          export UBSAN_OPTIONS="halt_on_error=1:log_path=$RUNNER_TEMP/ubsan"
           runtime=$(clang-18 -print-file-name=libclang_rt.asan-x86_64.so)
           test -f "$runtime"
           export LD_LIBRARY_PATH="$(dirname "$runtime"):${LD_LIBRARY_PATH:-}"
@@ -134,49 +133,23 @@ jobs:
           set -e
           echo "Server shutdown exit code: $stop_rc"
           count=$(awk '/AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/regression.log")
+          shopt -s nullglob
+          sanitizer_logs=("$RUNNER_TEMP"/asan.* "$RUNNER_TEMP"/ubsan.*)
+          echo "Separate sanitizer log files: ${#sanitizer_logs[@]}"
+          for f in "${sanitizer_logs[@]}"; do
+            n=$(awk '/AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$f")
+            count=$((count+n))
+          done
           echo "Sanitizer diagnostic count: $count"
+          echo "Server lifecycle diagnostic counts:"
+          for pattern in "terminated by signal" "segmentation fault" "PANIC:" "FATAL:" "database system is ready" "database system is shut down"; do
+            printf '%s: ' "$pattern"
+            grep -Eic "$pattern" "$RUNNER_TEMP/server.log" || true
+          done
           trap - EXIT
           test "$rc" -eq 0
           test "$count" -eq 0
           test "$stop_rc" -eq 0
-      - name: Prepare pinned PG18 image
-        if: matrix.mode == 'container-pg18-ubsan'
-        run: |
-          set -euo pipefail
-          image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
-          docker pull "$image"
-          printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
-          docker build --pull=false -t postgis-ownership .
-      - name: PG18 standard regression with upstream UBSan trap flags
-        if: matrix.mode == 'container-pg18-ubsan'
-        run: |
-          set -euo pipefail
-          docker run --rm -i postgis-ownership bash -s <<'SH'
-          set -euo pipefail
-          flags="-g3 -O0 -mtune=generic -fno-omit-frame-pointer -fsanitize=undefined -fsanitize-undefined-trap-on-error -fno-sanitize-recover"
-          printf 'int main(void) { return 0; }\n' >/tmp/compiler-smoke.c
-          clang $flags /tmp/compiler-smoke.c -o /tmp/compiler-smoke
-          /tmp/compiler-smoke
-          echo "UBSan compiler smoke: PASS"
-          ./autogen.sh
-          ./configure CC=clang CXX=clang++ CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="-Wl,-Bsymbolic-functions -Wl,-z,relro" >/tmp/configure.log 2>&1 || { tail -25 /tmp/configure.log; exit 1; }
-          make -j2 >/tmp/build.log 2>&1 || { tail -35 /tmp/build.log; exit 1; }
-          /usr/local/pgsql/bin/pg_ctl -c -l /tmp/server.log -o "-F" start
-          trap '/usr/local/pgsql/bin/pg_ctl -m fast stop >/dev/null 2>&1 || true' EXIT
-          psql -XAt -d postgres -c "show server_version"
-          set +e
-          make check RUNTESTFLAGS=--verbose >/tmp/regression.log 2>&1
-          rc=$?
-          set -e
-          /usr/local/pgsql/bin/pg_ctl -m fast stop >/dev/null
-          trap - EXIT
-          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" /tmp/regression.log || true
-          count=$(awk '/runtime error:|UndefinedBehaviorSanitizer|terminated by signal|Illegal instruction/{n++} END{print n+0}' /tmp/server.log /tmp/regression.log)
-          echo "UBSan trap or diagnostic count: $count"
-          echo "Regression exit code: $rc"
-          test "$rc" -eq 0
-          test "$count" -eq 0
-          SH
       - name: Scope
         if: always()
-        run: echo "PG16 native ASan/UBSan uses core and topology without raster or protobuf. PG18 uses upstream UBSan trap settings in the pinned image. PostgreSQL executables are stock binaries. Valgrind is already a separate passed gate."
+        run: echo "Matched baseline and combined PG16 tests use the same core/topology configuration and stock PostgreSQL executable. No new workload is introduced. PG18 UBSan and Valgrind passed separately."
