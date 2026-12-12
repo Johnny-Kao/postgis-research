@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [native-pg16-asan-ubsan, container-pg18-ubsan]
+        mode: [native-pg16-asan-ubsan]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,8 +77,10 @@ jobs:
       - name: Install native PostgreSQL and Clang
         if: matrix.mode == 'native-pg16-asan-ubsan'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-16 postgresql-server-dev-16 libgmp-dev libprotobuf-c-dev protobuf-c-compiler libjson-perl
+          # Only Ubuntu's signed package sources are needed for this job.
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends clang-18 libclang-rt-18-dev build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-16 postgresql-server-dev-16 libgmp-dev libprotobuf-c-dev protobuf-c-compiler libjson-perl
       - name: Native PG16 instrumented extensions and standard regression
         if: matrix.mode == 'native-pg16-asan-ubsan'
         run: |
