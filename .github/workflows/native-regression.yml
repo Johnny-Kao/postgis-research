@@ -1,4 +1,4 @@
-name: PostGIS combined ownership final regression
+name: PostGIS PG18 backend sanitizer regression
 on:
   push:
     branches: ['research/topology-memory-ownership']
@@ -6,13 +6,9 @@ permissions:
   contents: read
 jobs:
   ownership:
-    name: Combined / ${{ matrix.mode }}
+    name: Combined / PG18 extension ASan and UBSan
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [pg18-native-valgrind, clang-asan-ubsan]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,90 +70,51 @@ jobs:
           PY
           git diff --check
           git diff --stat
-      - name: Prepare standard PG18 image and ordinary benchmark
-        if: matrix.mode == 'pg18-native-valgrind'
+      - name: Prepare pinned PG18 build image
         run: |
           set -euo pipefail
-          cat > ownership-bench.sql <<'SQL'
-          \timing on
-          SELECT topology.CreateTopology('memory_regression', 0, 0);
-          SELECT 'before' AS stage, sum(total_bytes) AS allocated_bytes, sum(used_bytes) AS used_bytes FROM pg_backend_memory_contexts;
-          DO $work$
-          BEGIN
-            FOR i IN 0..5 LOOP
-              PERFORM topology.TopoGeo_AddLineString('memory_regression', ST_MakeLine(ST_MakePoint(i,0), ST_MakePoint(i,5)), 0);
-              PERFORM topology.TopoGeo_AddLineString('memory_regression', ST_MakeLine(ST_MakePoint(0,i), ST_MakePoint(5,i)), 0);
-            END LOOP;
-          END
-          $work$;
-          SELECT 'after' AS stage, sum(total_bytes) AS allocated_bytes, sum(used_bytes) AS used_bytes FROM pg_backend_memory_contexts;
-          SELECT (SELECT count(*) FROM memory_regression.node) AS nodes,
-                 (SELECT count(*) FROM memory_regression.edge_data) AS edges,
-                 (SELECT count(*) FROM memory_regression.face) AS faces,
-                 (SELECT count(*) FROM topology.ValidateTopology('memory_regression')) AS validation_errors;
-          SELECT topology.DropTopology('memory_regression');
-          SQL
           image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
           docker pull "$image"
           printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
           docker build --pull=false -t postgis-ownership .
-      - name: Full PG18 native regression and strict Valgrind
-        if: matrix.mode == 'pg18-native-valgrind'
+      - name: Run instrumented extensions through normal PG18 regression
         run: |
           set -euo pipefail
           docker run --rm postgis-ownership bash -c '
             set -euo pipefail
-            /usr/local/pgsql/bin/pg_ctl -c -l /tmp/logfile -o "-F" start
+            clang --version
+            runtime=$(clang -print-file-name=libclang_rt.asan-x86_64.so)
+            test -f "$runtime"
+            export LD_LIBRARY_PATH="$(dirname "$runtime"):${LD_LIBRARY_PATH:-}"
+            export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1
+            export UBSAN_OPTIONS=halt_on_error=1
             ./autogen.sh
-            ./configure CFLAGS="-g -O2 -fno-omit-frame-pointer" LDFLAGS="-Wl,-Bsymbolic-functions -Wl,-z,relro"
-            make -j2
-            echo "=== T2 normal CUnit ==="
-            make -C liblwgeom check
-            echo "=== T3 strict Valgrind accounting ==="
+            ./configure CC=clang CXX=clang++ CFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -shared-libasan" CXXFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -shared-libasan" LDFLAGS="-fsanitize=address,undefined -shared-libasan"
+            make -j2 >/tmp/ownership-build.log 2>&1 || { echo "Instrumented build failed"; tail -35 /tmp/ownership-build.log; exit 1; }
+            echo "Instrumented extension build: PASS"
+            for module in postgis/postgis-*.so topology/postgis_topology-*.so; do
+              test -f "$module"
+              nm -D "$module" >/tmp/ownership-symbols
+              grep -q "__asan_init" /tmp/ownership-symbols
+              grep -q "__ubsan_handle_" /tmp/ownership-symbols
+              echo "ASan and UBSan instrumentation verified: $module"
+            done
+            LD_PRELOAD="$runtime" /usr/local/pgsql/bin/pg_ctl -c -l /tmp/ownership-server.log -o "-F" start
+            trap "/usr/local/pgsql/bin/pg_ctl -m fast stop >/dev/null 2>&1 || true" EXIT
+            /usr/local/pgsql/bin/psql -XAt -d postgres -c "show server_version"
             set +e
-            CUNIT_WITH_VALGRIND=YES CUNIT_VALGRIND_FLAGS="--leak-check=full --error-exitcode=1" make -C liblwgeom check >/tmp/ownership-valgrind.log 2>&1
-            vg_status=$?
+            make check RUNTESTFLAGS=--verbose >/tmp/ownership-regression.log 2>&1
+            rc=$?
             set -e
-            grep -E "tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]|definitely lost:|indirectly lost:|ERROR SUMMARY:" /tmp/ownership-valgrind.log
-            grep -q "ERROR SUMMARY:" /tmp/ownership-valgrind.log
-            echo "VALGRIND_EXIT=$vg_status"
-            test "$vg_status" -eq 0
-              echo "=== T4 native PostgreSQL regression ==="
-              env -u CUNIT_WITH_VALGRIND -u CUNIT_VALGRIND_FLAGS make check RUNTESTFLAGS=--verbose
-              echo "=== T4 bounded ordinary topology sample ==="
-              export POSTGIS_REGRESS_DB=postgis_memory_bench
-              export POSTGIS_TOP_BUILD_DIR="$PWD"
-              perl regress/run_test.pl --topology --nodrop topology/test/regress/topogeo_addlinestring.sql
-              db=$(psql -XAt -d postgres -c "select datname from pg_database" | grep "^postgis_memory_bench")
-              test -n "$db"
-              for i in 1 2 3; do
-                echo "SAMPLE=$i"
-                psql -X -v ON_ERROR_STOP=1 -d "$db" -f /src/postgis/ownership-bench.sql
-              done
+            /usr/local/pgsql/bin/pg_ctl -m fast stop >/dev/null
+            trap - EXIT
+            grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" /tmp/ownership-regression.log || true
+            count=$(grep -Eic "AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|LeakSanitizer|DEADLYSIGNAL" /tmp/ownership-server.log /tmp/ownership-regression.log | awk -F: "{sum+=\$NF} END {print sum+0}")
+            echo "Backend and regression sanitizer diagnostic count: $count"
+            echo "Full regression exit code: $rc"
+            test "$rc" -eq 0
+            test "$count" -eq 0
           '
-      - name: Install Clang toolchain
-        if: matrix.mode == 'clang-asan-ubsan'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-server-dev-16 libgmp-dev
-          clang-18 --version
-          test -f "$(clang-18 -print-resource-dir)/include/sanitizer/allocator_interface.h"
-      - name: Configure instrumented unit build
-        if: matrix.mode == 'clang-asan-ubsan'
-        run: |
-          ./autogen.sh
-          ./configure CC=clang-18 --without-raster --without-protobuf --with-pgconfig=/usr/lib/postgresql/16/bin/pg_config CFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined" LDFLAGS="-fsanitize=address,undefined"
-          make -j2 -C liblwgeom
-      - name: Existing CUnit with ASan and UBSan
-        if: matrix.mode == 'clang-asan-ubsan'
-        env:
-          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1
-        run: |
-          if make -C liblwgeom check > "$RUNNER_TEMP/native-regression.log" 2>&1; then
-            grep -E 'tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]' "$RUNNER_TEMP/native-regression.log"
-            echo "Sanitizer unit regression exit: 0"
-          else
-            echo "::error::Instrumented regression did not pass; raw diagnostics withheld."
-            exit 1
-          fi
+      - name: Scope
+        if: always()
+        run: echo "PostGIS and topology extensions are instrumented; PostgreSQL server executable itself is the pinned stock PG18 binary. Leak checking remains a separate Valgrind gate."
