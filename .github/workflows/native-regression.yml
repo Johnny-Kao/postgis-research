@@ -1,4 +1,4 @@
-name: PostGIS PG16 sanitizer baseline comparison
+name: PostGIS PG16 staged backend regression
 on:
   push:
     branches: ['research/topology-memory-ownership']
@@ -113,12 +113,59 @@ jobs:
           export PGUSER="$(id -un)"
           mkdir -p "$PGHOST"
           initdb -D "$PGDATA" -A trust --no-locale -E UTF8 > "$RUNNER_TEMP/initdb.log"
-          LD_PRELOAD="$runtime" pg_ctl -D "$PGDATA" -l "$RUNNER_TEMP/server.log" -o "-F -k $PGHOST -p $PGPORT -c listen_addresses=" -w start
+          # Check the local database cluster independently of the extension.
+          pg_ctl -D "$PGDATA" -l "$RUNNER_TEMP/stock-server.log" -o "-F -k $PGHOST -p $PGPORT -c listen_addresses=" -w start
+          psql -XAt -v ON_ERROR_STOP=1 -d postgres -c "SELECT 1"
+          pg_ctl -D "$PGDATA" -m fast -t 30 -w stop
+          echo "Stock PostgreSQL startup, SQL and shutdown: PASS"
+          # Prepare the same staged installation used by the upstream suite.
+          make staged-install > "$RUNNER_TEMP/stage.log" 2>&1 || { echo "Staged install failed"; exit 1; }
+          echo "Staged installation: PASS"
+          # Start only the database server with the runtime, not its control utility.
+          env LD_PRELOAD="$runtime" postgres -D "$PGDATA" -F -k "$PGHOST" -p "$PGPORT" -c listen_addresses= -c log_min_messages=log > "$RUNNER_TEMP/server.log" 2>&1 &
+          server_pid=$!
           trap 'pg_ctl -D "$PGDATA" -m fast -t 10 stop >/dev/null 2>&1 || true' EXIT
-          psql -XAt -d postgres -c "show server_version"
+          ready=0
+          for i in $(seq 1 30); do
+            if pg_isready -q -d postgres; then ready=1; break; fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          echo "Instrumented server ready: $ready"
+          test "$ready" -eq 1
           set +e
-          make check RUNTESTFLAGS=--verbose > "$RUNNER_TEMP/regression.log" 2>&1
-          rc=$?
+          timeout 30 psql -XAt -v ON_ERROR_STOP=1 -d postgres -c "SELECT 1" > "$RUNNER_TEMP/sql-smoke.log" 2>&1
+          sql_rc=$?
+          echo "Ordinary SQL smoke exit: $sql_rc"
+          stage_rc=99
+          rc=99
+          if [ "$sql_rc" -eq 0 ]; then
+            createdb ownership_smoke
+            create_rc=$?
+            stage_rc=$create_rc
+            if [ "$create_rc" -eq 0 ]; then
+              staged="$PWD/regress/00-regress-install/share/contrib/postgis"
+              timeout 90 psql -Xq -v ON_ERROR_STOP=1 -d ownership_smoke -f "$staged/postgis.sql" > "$RUNNER_TEMP/extension-smoke.log" 2>&1
+              stage_rc=$?
+              echo "Core SQL installation exit: $stage_rc"
+              if [ "$stage_rc" -eq 0 ]; then
+                timeout 90 psql -Xq -v ON_ERROR_STOP=1 -d ownership_smoke -f "$staged/spatial_ref_sys.sql" -f "$staged/topology.sql" >> "$RUNNER_TEMP/extension-smoke.log" 2>&1
+                stage_rc=$?
+                echo "Topology SQL installation exit: $stage_rc"
+              fi
+              if [ "$stage_rc" -eq 0 ]; then
+                timeout 30 psql -XAt -v ON_ERROR_STOP=1 -d ownership_smoke -c "SELECT postgis_lib_version()" >> "$RUNNER_TEMP/extension-smoke.log" 2>&1
+                stage_rc=$?
+                echo "Extension version query exit: $stage_rc"
+              fi
+            fi
+          fi
+          if [ "$sql_rc" -eq 0 ] && [ "$stage_rc" -eq 0 ]; then
+            make check RUNTESTFLAGS=--verbose > "$RUNNER_TEMP/regression.log" 2>&1
+            rc=$?
+          else
+            echo "Full regression blocked by prerequisite smoke test" > "$RUNNER_TEMP/regression.log"
+          fi
           set -e
           echo "Regression exit code: $rc"
           grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" "$RUNNER_TEMP/regression.log" || true
@@ -132,6 +179,9 @@ jobs:
           stop_rc=$?
           set -e
           echo "Server shutdown exit code: $stop_rc"
+          if [ "$stop_rc" -eq 0 ]; then
+            wait "$server_pid"
+          fi
           count=$(awk '/AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/regression.log")
           shopt -s nullglob
           sanitizer_logs=("$RUNNER_TEMP"/asan.* "$RUNNER_TEMP"/ubsan.*)
@@ -147,6 +197,8 @@ jobs:
             grep -Eic "$pattern" "$RUNNER_TEMP/server.log" || true
           done
           trap - EXIT
+          test "$sql_rc" -eq 0
+          test "$stage_rc" -eq 0
           test "$rc" -eq 0
           test "$count" -eq 0
           test "$stop_rc" -eq 0
