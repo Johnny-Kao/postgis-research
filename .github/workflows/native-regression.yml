@@ -1,4 +1,4 @@
-name: PostGIS topology ownership regression
+name: PostGIS combined ownership final regression
 on:
   push:
     branches: ['research/topology-memory-ownership']
@@ -6,31 +6,27 @@ permissions:
   contents: read
 jobs:
   ownership:
-    name: PG18 / ${{ matrix.variant }}
+    name: Combined / ${{ matrix.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
-        variant: [baseline, p1, p2, p3, p4, combined]
+        mode: [pg18-native-valgrind, clang-asan-ubsan]
     steps:
       - uses: actions/checkout@v4
         with:
           repository: Johnny-Kao/postgis
           ref: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
           persist-credentials: false
-      - name: Apply independent ownership candidate
-        env:
-          VARIANT: ${{ matrix.variant }}
+      - name: Apply reviewed combined ownership cleanup
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
           python3 - <<'PY'
-          import os, re
+          import re
           from pathlib import Path
-          variant = os.environ["VARIANT"]
-          selected = {"p1","p2","p3","p4"} if variant == "combined" else {variant}
+          selected = {"p1", "p2", "p3", "p4"}
           def replace_once(path, old, new):
               p = Path(path)
               s = p.read_text()
@@ -38,8 +34,8 @@ jobs:
               p.write_text(s.replace(old, new, 1))
           topo = "liblwgeom/topo/lwgeom_topo.c"
           if "p1" in selected:
-              old = "\t} /* ! skipChecks */\n\n\t/*\n\t * All checks passed, time to prepare the new edge"
-              new = "\t} /* ! skipChecks */\n\telse if (num_nodes)\n\t\t_lwt_release_nodes(endpoints, num_nodes);\n\n\t/*\n\t * All checks passed, time to prepare the new edge"
+              old = "\t\tif (num_nodes)\n\t\t\t_lwt_release_nodes(endpoints, num_nodes);\n\n\t\tif (_lwt_CheckEdgeCrossing(topo, start_node, end_node, geom, 0))\n\t\t\treturn -1;\n\n\t} /* ! skipChecks */"
+              new = "\t} /* ! skipChecks */\n\n\tif (num_nodes)\n\t\t_lwt_release_nodes(endpoints, num_nodes);\n\n\tif (!skipChecks && _lwt_CheckEdgeCrossing(topo, start_node, end_node, geom, 0))\n\t\treturn -1;"
               replace_once(topo, old, new)
           if "p2" in selected:
               p = Path("liblwgeom/cunit/cu_topo.c")
@@ -63,10 +59,10 @@ jobs:
           if "p3" in selected:
               replace_once(topo,
                   "\t/* 2.4. Split by pre-existing nodes",
-                  "\tint owned_endpoint_start = nearbyindex;\n\n\t/* 2.4. Split by pre-existing nodes")
+                  "\t/* Newly allocated edge endpoints follow the borrowed nearby geometries. */\n\tconst int first_owned_endpoint = nearbyindex;\n\n\t/* 2.4. Split by pre-existing nodes")
               replace_once(topo,
                   "\t\tLWDEBUGG(1, noded, \"Node-split\");\n\t\t/* will not release the geoms array */\n\t\tlwcollection_release(col);\n\t}\n",
-                  "\t\tLWDEBUGG(1, noded, \"Node-split\");\n\t\t/* will not release the geoms array */\n\t\tlwcollection_release(col);\n\t}\n\tfor (int ei = owned_endpoint_start; ei < nearbyindex; ei++)\n\t\tlwgeom_free(state.nearby[ei]);\n")
+                  "\t\tLWDEBUGG(1, noded, \"Node-split\");\n\t\t/* will not release the geoms array */\n\t\tlwcollection_release(col);\n\t}\n\t/* Free only the endpoints created above, not the borrowed geometries. */\n\tfor (int ei = first_owned_endpoint; ei < nearbyindex; ei++)\n\t\tlwgeom_free(state.nearby[ei]);\n")
               replace_once(topo, "\t/* TODO: free up endpoints of nearbyedges */\n", "")
           if "p4" in selected:
               p = Path("liblwgeom/topo/lwgeom_topo_polygonizer.c")
@@ -79,6 +75,7 @@ jobs:
           git diff --check
           git diff --stat
       - name: Prepare standard PG18 image and ordinary benchmark
+        if: matrix.mode == 'pg18-native-valgrind'
         run: |
           set -euo pipefail
           cat > ownership-bench.sql <<'SQL'
@@ -104,12 +101,11 @@ jobs:
           docker pull "$image"
           printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
           docker build --pull=false -t postgis-ownership .
-      - name: T2 and T3 - existing native tests and Valgrind accounting
-        env:
-          VARIANT: ${{ matrix.variant }}
+      - name: Full PG18 native regression and strict Valgrind
+        if: matrix.mode == 'pg18-native-valgrind'
         run: |
           set -euo pipefail
-          docker run --rm -e VARIANT="$VARIANT" postgis-ownership bash -c '
+          docker run --rm postgis-ownership bash -c '
             set -euo pipefail
             /usr/local/pgsql/bin/pg_ctl -c -l /tmp/logfile -o "-F" start
             ./autogen.sh
@@ -125,7 +121,7 @@ jobs:
             grep -E "tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]|definitely lost:|indirectly lost:|ERROR SUMMARY:" /tmp/ownership-valgrind.log
             grep -q "ERROR SUMMARY:" /tmp/ownership-valgrind.log
             echo "VALGRIND_EXIT=$vg_status"
-            if [ "$VARIANT" = baseline ] || [ "$VARIANT" = combined ]; then
+            test "$vg_status" -eq 0
               echo "=== T4 native PostgreSQL regression ==="
               env -u CUNIT_WITH_VALGRIND -u CUNIT_VALGRIND_FLAGS make check RUNTESTFLAGS=--verbose
               echo "=== T4 bounded ordinary topology sample ==="
@@ -138,11 +134,30 @@ jobs:
                 echo "SAMPLE=$i"
                 psql -X -v ON_ERROR_STOP=1 -d "$db" -f /src/postgis/ownership-bench.sql
               done
-            fi
-            if [ "$VARIANT" = combined ]; then
-              test "$vg_status" -eq 0
-            fi
           '
-      - name: Scope
-        if: always()
-        run: echo "Individual candidates may retain baseline leaks. Combined strict Valgrind is the zero-leak gate. T4 measures post-operation context bytes, not peak RSS."
+      - name: Install Clang toolchain
+        if: matrix.mode == 'clang-asan-ubsan'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-server-dev-16 libgmp-dev
+          clang-18 --version
+          test -f "$(clang-18 -print-resource-dir)/include/sanitizer/allocator_interface.h"
+      - name: Configure instrumented unit build
+        if: matrix.mode == 'clang-asan-ubsan'
+        run: |
+          ./autogen.sh
+          ./configure CC=clang-18 --without-raster --without-protobuf --with-pgconfig=/usr/lib/postgresql/16/bin/pg_config CFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined" LDFLAGS="-fsanitize=address,undefined"
+          make -j2 -C liblwgeom
+      - name: Existing CUnit with ASan and UBSan
+        if: matrix.mode == 'clang-asan-ubsan'
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          if make -C liblwgeom check > "$RUNNER_TEMP/native-regression.log" 2>&1; then
+            grep -E 'tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]' "$RUNNER_TEMP/native-regression.log"
+            echo "Sanitizer unit regression exit: 0"
+          else
+            echo "::error::Instrumented regression did not pass; raw diagnostics withheld."
+            exit 1
+          fi
