@@ -80,7 +80,7 @@ jobs:
           # Only Ubuntu's signed package sources are needed for this job.
           test -f /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends clang-18 libclang-rt-18-dev build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-16 postgresql-server-dev-16 libgmp-dev libprotobuf-c-dev protobuf-c-compiler libjson-perl
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends clang-18 libclang-rt-18-dev clang-19 llvm-19 build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-16 postgresql-server-dev-16 libgmp-dev libprotobuf-c-dev protobuf-c-compiler libjson-perl
       - name: Native PG16 instrumented extensions and standard regression
         if: matrix.mode == 'native-pg16-asan-ubsan'
         run: |
@@ -91,6 +91,9 @@ jobs:
           runtime=$(clang-18 -print-file-name=libclang_rt.asan-x86_64.so)
           test -f "$runtime"
           export LD_LIBRARY_PATH="$(dirname "$runtime"):${LD_LIBRARY_PATH:-}"
+          test -x /usr/bin/clang-19
+          test -x /usr/bin/llvm-lto-19
+          /usr/bin/clang-19 --version
           printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/compiler-smoke.c"
           clang-18 -fsanitize=address,undefined "$RUNNER_TEMP/compiler-smoke.c" -o "$RUNNER_TEMP/compiler-smoke"
           "$RUNNER_TEMP/compiler-smoke"
