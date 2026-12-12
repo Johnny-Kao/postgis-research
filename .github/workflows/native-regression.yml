@@ -1,80 +1,29 @@
-name: PostGIS regression with source-built ASan PostgreSQL
+name: PostGIS topology exact staging T3 and QC
 on:
   push:
     branches: ['research/topology-memory-ownership']
+  workflow_dispatch:
 permissions:
   contents: read
+env:
+  BASE: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
+  STAGING: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
 jobs:
-  ownership:
-    name: PG16 ASan / ${{ matrix.variant }}
+  asan:
+    name: T3 / PG16 source-built ASan
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [baseline, combined]
     steps:
       - uses: actions/checkout@v4
         with:
           repository: Johnny-Kao/postgis
-          ref: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
+          ref: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+          fetch-depth: 4
           persist-credentials: false
-      - name: Apply reviewed combined ownership cleanup
-        if: matrix.variant == 'combined'
+      - name: Exact Staging HEAD
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-          selected = {"p1", "p2", "p3", "p4"}
-          def replace_once(path, old, new):
-              p = Path(path)
-              s = p.read_text()
-              assert s.count(old) == 1, (path, s.count(old))
-              p.write_text(s.replace(old, new, 1))
-          topo = "liblwgeom/topo/lwgeom_topo.c"
-          if "p1" in selected:
-              old = "\t\tif (num_nodes)\n\t\t\t_lwt_release_nodes(endpoints, num_nodes);\n\n\t\tif (_lwt_CheckEdgeCrossing(topo, start_node, end_node, geom, 0))\n\t\t\treturn -1;\n\n\t} /* ! skipChecks */"
-              new = "\t} /* ! skipChecks */\n\n\tif (num_nodes)\n\t\t_lwt_release_nodes(endpoints, num_nodes);\n\n\tif (!skipChecks && _lwt_CheckEdgeCrossing(topo, start_node, end_node, geom, 0))\n\t\treturn -1;"
-              replace_once(topo, old, new)
-          if "p2" in selected:
-              p = Path("liblwgeom/cunit/cu_topo.c")
-              s = p.read_text()
-              pattern = r"lwt_AddIsoNode\((\&\w+),\s*(\d+),\s*lwpoint_make2d\(SRID_UNKNOWN,\s*(.*?),\s*(.*?)\),\s*1\)"
-              s, n = re.subn(pattern, r"me_add_owned_point(\1, \2, \3, \4)", s)
-              assert n == 17, n
-              marker = "static void\ntest_lwt_AddFaceSplit_ring_index(void)"
-              assert s.count(marker) == 1
-              helper = """static LWT_ELEMID
-          me_add_owned_point(LWT_TOPOLOGY *topo, LWT_ELEMID face, double x, double y)
-          {
-              LWPOINT *pt = lwpoint_make2d(SRID_UNKNOWN, x, y);
-              LWT_ELEMID id = lwt_AddIsoNode(topo, face, pt, 1);
-              lwpoint_free(pt);
-              return id;
-          }
-
-          """
-              p.write_text(s.replace(marker, helper + marker, 1))
-          if "p3" in selected:
-              replace_once(topo,
-                  "\t/* 2.4. Split by pre-existing nodes",
-                  "\t/* Newly allocated edge endpoints follow the borrowed nearby geometries. */\n\tconst int first_owned_endpoint = nearbyindex;\n\n\t/* 2.4. Split by pre-existing nodes")
-              replace_once(topo,
-                  "\t\tLWDEBUGG(1, noded, \"Node-split\");\n\t\t/* will not release the geoms array */\n\t\tlwcollection_release(col);\n\t}\n",
-                  "\t\tLWDEBUGG(1, noded, \"Node-split\");\n\t\t/* will not release the geoms array */\n\t\tlwcollection_release(col);\n\t}\n\t/* Free only the endpoints created above, not the borrowed geometries. */\n\tfor (int ei = first_owned_endpoint; ei < nearbyindex; ei++)\n\t\tlwgeom_free(state.nearby[ei]);\n")
-              replace_once(topo, "\t/* TODO: free up endpoints of nearbyedges */\n", "")
-          if "p4" in selected:
-              p = Path("liblwgeom/topo/lwgeom_topo_polygonizer.c")
-              s = p.read_text()
-              old = "    LWT_EDGERING_CLEAN((a)->rings[j]); " + chr(92) + "\n"
-              new = old + "    lwfree((a)->rings[j]); " + chr(92) + "\n"
-              assert s.count(old) == 1
-              p.write_text(s.replace(old, new, 1))
-          PY
-          git diff --check
-          git diff --stat
+          test "$(git rev-parse HEAD)" = "$STAGING"
+          git diff --check "$BASE..$STAGING"
       - name: Install compiler and build dependencies
         run: |
           set -euo pipefail
@@ -160,6 +109,127 @@ jobs:
           echo "ASan report files: ${#logs[@]}"
           test "$count" -eq 0
           test "${#logs[@]}" -eq 0
-      - name: Scope
+  native:
+    name: T3 / PG18 native and strict Valgrind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/postgis
+          ref: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact Staging HEAD
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING"
+          git diff --check "$BASE..$STAGING"
+      - name: Pinned upstream environment and native suite
+        run: |
+          set -euo pipefail
+          image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
+          docker pull "$image"
+          printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
+          docker build --pull=false -t postgis-staging .
+          set +e
+          docker run --rm postgis-staging bash ci/github/run_tests.sh > "$RUNNER_TEMP/native.log" 2>&1
+          rc=$?
+          set -e
+          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]|ERROR SUMMARY:" "$RUNNER_TEMP/native.log" || true
+          echo "Native regression exit: $rc"
+          test "$rc" -eq 0
+          grep -q 'ERROR SUMMARY: 0 errors from 0 contexts' "$RUNNER_TEMP/native.log"
+          test "$(grep -c 'Run tests: 441' "$RUNNER_TEMP/native.log")" -ge 2
+  ubsan:
+    name: T3 / PG18 upstream UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/postgis
+          ref: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact Staging HEAD
+        run: |
+          test "$(git rev-parse HEAD)" = "$STAGING"
+          git diff --check "$BASE..$STAGING"
+      - name: Pinned environment and upstream UBSan flags
+        run: |
+          set -euo pipefail
+          image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
+          docker pull "$image"
+          printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
+          docker build --pull=false -t postgis-staging .
+          docker run --rm -i postgis-staging bash -s <<'SH'
+          set -euo pipefail
+          flags="-g3 -O0 -mtune=generic -fno-omit-frame-pointer -fsanitize=undefined -fsanitize-undefined-trap-on-error -fno-sanitize-recover"
+          ./autogen.sh
+          ./configure CC=clang CXX=clang++ CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="-Wl,-Bsymbolic-functions -Wl,-z,relro" >/tmp/configure.log 2>&1 || { tail -25 /tmp/configure.log; exit 1; }
+          make -j2 >/tmp/build.log 2>&1 || { echo "Build failed"; exit 1; }
+          /usr/local/pgsql/bin/pg_ctl -c -l /tmp/server.log -o "-F" start
+          trap '/usr/local/pgsql/bin/pg_ctl -m fast stop >/dev/null 2>&1 || true' EXIT
+          set +e
+          make check RUNTESTFLAGS=--verbose >/tmp/regression.log 2>&1
+          rc=$?
+          set -e
+          /usr/local/pgsql/bin/pg_ctl -m fast stop >/dev/null
+          trap - EXIT
+          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" /tmp/regression.log || true
+          count=$(awk '/runtime error:|UndefinedBehaviorSanitizer|terminated by signal|Illegal instruction/{n++} END{print n+0}' /tmp/server.log /tmp/regression.log)
+          echo "UBSan diagnostic count: $count"
+          echo "Regression exit code: $rc"
+          test "$rc" -eq 0
+          test "$count" -eq 0
+          test "$(grep -c 'Run tests: 441' /tmp/regression.log)" -ge 2
+          SH
+  qc:
+    name: QC / exact source and upstream style
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/postgis
+          ref: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Audit commit provenance and allowlist
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$STAGING"
+          git merge-base --is-ancestor "$BASE" "$STAGING"
+          test "$(git rev-list --count "$BASE..$STAGING")" -eq 2
+          git diff --check "$BASE..$STAGING"
+          git diff --stat "$BASE..$STAGING"
+          git log --format='%h %an | %s' "$BASE..$STAGING"
+          python3 - <<'PY'
+          import subprocess, os
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True)
+          base, head = os.environ["BASE"], os.environ["STAGING"]
+          expected = {"liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
+          assert set(git("diff", "--name-only", base, head).splitlines()) == expected
+          assert set(git("log", "--format=%an", base+".."+head).splitlines()) == {"Johnny Kao"}
+          assert not any("co-authored-by:" in line.lower() for line in git("log", "--format=%B", base+".."+head).splitlines())
+          print("Allowlist, author identity, commit count and trailer audit: PASS")
+          PY
+      - name: Native changed-hunk formatter
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/format"
+          "$RUNNER_TEMP/format/bin/pip" install clang-format==19.1.7
+          export PATH="$RUNNER_TEMP/format/bin:$PATH"
+          git-clang-format --diff "$BASE" "$STAGING" -- liblwgeom/cunit/cu_topo.c liblwgeom/topo/lwgeom_topo.c liblwgeom/topo/lwgeom_topo_polygonizer.c | tee "$RUNNER_TEMP/format.log"
+          if grep -q '^diff --git' "$RUNNER_TEMP/format.log"; then exit 1; fi
+          git diff --exit-code
+      - name: Native NEWS check
         if: always()
-        run: echo "Both variants run the existing upstream suite with matching ASan-instrumented PostgreSQL and PostGIS, no LD_PRELOAD. LLVM JIT, raster and protobuf are excluded from this ASan build; PG18 UBSan and full native regression passed separately. No new test workload."
+        run: sh utils/docs/check_news.sh --base-ref="$BASE" .
+      - name: Native contributor credits check
+        if: always()
+        run: python3 -B utils/docs/check_contributor_credits.py --repo .
+      - name: Submission scope
+        if: always()
+        run: echo "NEWS and new contributor credit are tracked separately pending an actual tracker ID and metadata completion. Other platforms and dependency combinations remain upstream CI-only."
