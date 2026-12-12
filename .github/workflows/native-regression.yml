@@ -1,4 +1,4 @@
-name: PostGIS PG16 staged backend regression
+name: PostGIS regression with source-built ASan PostgreSQL
 on:
   push:
     branches: ['research/topology-memory-ownership']
@@ -8,7 +8,7 @@ jobs:
   ownership:
     name: PG16 ASan / ${{ matrix.variant }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -75,133 +75,91 @@ jobs:
           PY
           git diff --check
           git diff --stat
-      - name: Install native PostgreSQL and Clang
-        run: |
-          # Only Ubuntu's signed package sources are needed for this job.
-          test -f /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends clang-18 libclang-rt-18-dev clang-19 llvm-19 build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev postgresql-16 postgresql-server-dev-16 libgmp-dev libprotobuf-c-dev protobuf-c-compiler libjson-perl
-      - name: Native PG16 instrumented extensions and standard regression
+      - name: Install compiler and build dependencies
         run: |
           set -euo pipefail
-          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends clang-18 libclang-rt-18-dev build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev libgmp-dev libicu-dev libreadline-dev zlib1g-dev libjson-perl
+      - name: Build pinned PostgreSQL 16.16 with matching ASan runtime
+        run: |
+          set -euo pipefail
           export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:log_path=$RUNNER_TEMP/asan"
-          export UBSAN_OPTIONS="halt_on_error=1:log_path=$RUNNER_TEMP/ubsan"
-          runtime=$(clang-18 -print-file-name=libclang_rt.asan-x86_64.so)
-          test -f "$runtime"
-          export LD_LIBRARY_PATH="$(dirname "$runtime"):${LD_LIBRARY_PATH:-}"
-          test -x /usr/bin/clang-19
-          test -x /usr/bin/llvm-lto-19
-          /usr/bin/clang-19 --version
-          printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/compiler-smoke.c"
-          clang-18 -fsanitize=address,undefined "$RUNNER_TEMP/compiler-smoke.c" -o "$RUNNER_TEMP/compiler-smoke"
-          "$RUNNER_TEMP/compiler-smoke"
-          echo "Native sanitizer compiler smoke: PASS"
+          flags="-g -O1 -fno-omit-frame-pointer -fsanitize=address"
+          git clone --depth 1 --branch REL_16_16 https://github.com/postgres/postgres.git "$RUNNER_TEMP/pg-src"
+          cd "$RUNNER_TEMP/pg-src"
+          test "$(git rev-parse HEAD)" = c0534eb02de050ac1035ad7b3ad7c3f02980f153
+          ./configure --prefix="$RUNNER_TEMP/pg-asan" --without-llvm CC=clang-18 CFLAGS="$flags" LDFLAGS="-fsanitize=address" > "$RUNNER_TEMP/pg-configure.log" 2>&1 || { tail -25 "$RUNNER_TEMP/pg-configure.log"; exit 1; }
+          make -j4 > "$RUNNER_TEMP/pg-build.log" 2>&1 || { tail -35 "$RUNNER_TEMP/pg-build.log"; exit 1; }
+          make install > "$RUNNER_TEMP/pg-install.log" 2>&1 || { tail -25 "$RUNNER_TEMP/pg-install.log"; exit 1; }
+          nm -D "$RUNNER_TEMP/pg-asan/bin/postgres" > "$RUNNER_TEMP/pg-symbols"
+          grep -q __asan_init "$RUNNER_TEMP/pg-symbols"
+          echo "PostgreSQL native ASan instrumentation: verified"
+          "$RUNNER_TEMP/pg-asan/bin/postgres" --version
+      - name: Build PostGIS using the same compiler and PGXS
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/pg-asan/bin:$PATH"
+          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:log_path=$RUNNER_TEMP/asan"
+          flags="-g -O1 -fno-omit-frame-pointer -fsanitize=address"
           ./autogen.sh
-          ./configure CC=clang-18 CXX=clang++-18 --without-raster --without-protobuf --with-pgconfig=/usr/lib/postgresql/16/bin/pg_config CFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all" CXXFLAGS="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=address,undefined" > "$RUNNER_TEMP/configure.log" 2>&1 || { tail -25 "$RUNNER_TEMP/configure.log"; exit 1; }
-          make -j2 > "$RUNNER_TEMP/build.log" 2>&1 || { tail -35 "$RUNNER_TEMP/build.log"; exit 1; }
+          ./configure CC=clang-18 CXX=clang++-18 --without-raster --without-protobuf --with-pgconfig="$RUNNER_TEMP/pg-asan/bin/pg_config" CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="-fsanitize=address" > "$RUNNER_TEMP/configure.log" 2>&1 || { tail -25 "$RUNNER_TEMP/configure.log"; exit 1; }
+          make -j4 > "$RUNNER_TEMP/build.log" 2>&1 || { tail -35 "$RUNNER_TEMP/build.log"; exit 1; }
           for module in postgis/postgis-*.so topology/postgis_topology-*.so; do
             test -f "$module"
             nm -D "$module" > "$RUNNER_TEMP/module-symbols"
             grep -q __asan_init "$RUNNER_TEMP/module-symbols"
-            grep -q __ubsan_handle_ "$RUNNER_TEMP/module-symbols"
-            echo "ASan and UBSan instrumentation verified: $module"
+            echo "ASan instrumentation verified: $module"
           done
+          make staged-install > "$RUNNER_TEMP/stage.log" 2>&1 || { echo "Staged install failed"; exit 1; }
+      - name: Run ordinary upstream regression with the instrumented server
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/pg-asan/bin:$PATH"
+          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:log_path=$RUNNER_TEMP/asan"
           export PGDATA="$RUNNER_TEMP/pgdata"
           export PGHOST="$RUNNER_TEMP/pgsocket"
           export PGPORT=55432
           export PGUSER="$(id -un)"
           mkdir -p "$PGHOST"
           initdb -D "$PGDATA" -A trust --no-locale -E UTF8 > "$RUNNER_TEMP/initdb.log"
-          # Check the local database cluster independently of the extension.
-          pg_ctl -D "$PGDATA" -l "$RUNNER_TEMP/stock-server.log" -o "-F -k $PGHOST -p $PGPORT -c listen_addresses=" -w start
-          psql -XAt -v ON_ERROR_STOP=1 -d postgres -c "SELECT 1"
-          pg_ctl -D "$PGDATA" -m fast -t 30 -w stop
-          echo "Stock PostgreSQL startup, SQL and shutdown: PASS"
-          # Prepare the same staged installation used by the upstream suite.
-          make staged-install > "$RUNNER_TEMP/stage.log" 2>&1 || { echo "Staged install failed"; exit 1; }
-          echo "Staged installation: PASS"
-          # Start only the database server with the runtime, not its control utility.
-          env LD_PRELOAD="$runtime" postgres -D "$PGDATA" -F -k "$PGHOST" -p "$PGPORT" -c listen_addresses= -c log_min_messages=log > "$RUNNER_TEMP/server.log" 2>&1 &
-          server_pid=$!
+          pg_ctl -D "$PGDATA" -l "$RUNNER_TEMP/server.log" -o "-F -k $PGHOST -p $PGPORT -c listen_addresses=" -w start
           trap 'pg_ctl -D "$PGDATA" -m fast -t 10 stop >/dev/null 2>&1 || true' EXIT
-          ready=0
-          for i in $(seq 1 30); do
-            if pg_isready -q -d postgres; then ready=1; break; fi
-            if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
-            sleep 1
-          done
-          echo "Instrumented server ready: $ready"
-          test "$ready" -eq 1
+          psql -XAt -v ON_ERROR_STOP=1 -d postgres -c "SELECT 1"
+          echo "Instrumented PostgreSQL ordinary SQL: PASS"
           set +e
-          timeout 30 psql -XAt -v ON_ERROR_STOP=1 -d postgres -c "SELECT 1" > "$RUNNER_TEMP/sql-smoke.log" 2>&1
-          sql_rc=$?
-          echo "Ordinary SQL smoke exit: $sql_rc"
-          stage_rc=99
-          rc=99
-          if [ "$sql_rc" -eq 0 ]; then
-            createdb ownership_smoke
-            create_rc=$?
-            stage_rc=$create_rc
-            if [ "$create_rc" -eq 0 ]; then
-              staged="$PWD/regress/00-regress-install/share/contrib/postgis"
-              timeout 90 psql -Xq -v ON_ERROR_STOP=1 -d ownership_smoke -f "$staged/postgis.sql" > "$RUNNER_TEMP/extension-smoke.log" 2>&1
-              stage_rc=$?
-              echo "Core SQL installation exit: $stage_rc"
-              if [ "$stage_rc" -eq 0 ]; then
-                timeout 90 psql -Xq -v ON_ERROR_STOP=1 -d ownership_smoke -f "$staged/spatial_ref_sys.sql" -f "$staged/topology.sql" >> "$RUNNER_TEMP/extension-smoke.log" 2>&1
-                stage_rc=$?
-                echo "Topology SQL installation exit: $stage_rc"
-              fi
-              if [ "$stage_rc" -eq 0 ]; then
-                timeout 30 psql -XAt -v ON_ERROR_STOP=1 -d ownership_smoke -c "SELECT postgis_lib_version()" >> "$RUNNER_TEMP/extension-smoke.log" 2>&1
-                stage_rc=$?
-                echo "Extension version query exit: $stage_rc"
-              fi
-            fi
-          fi
-          if [ "$sql_rc" -eq 0 ] && [ "$stage_rc" -eq 0 ]; then
-            make check RUNTESTFLAGS=--verbose > "$RUNNER_TEMP/regression.log" 2>&1
-            rc=$?
-          else
-            echo "Full regression blocked by prerequisite smoke test" > "$RUNNER_TEMP/regression.log"
-          fi
-          set -e
-          echo "Regression exit code: $rc"
-          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" "$RUNNER_TEMP/regression.log" || true
-          echo "Regression infrastructure diagnostic counts:"
-          for pattern in "Permission denied" "could not access file" "No such file or directory" "connection refused" "server closed the connection" "undefined symbol" "make:.*Error"; do
-            printf '%s: ' "$pattern"
-            grep -Eic "$pattern" "$RUNNER_TEMP/regression.log" || true
-          done
-          set +e
+          make check RUNTESTFLAGS=--verbose > "$RUNNER_TEMP/regression.log" 2>&1
+          rc=$?
           pg_ctl -D "$PGDATA" -m fast -t 30 -w stop >/dev/null 2>&1
           stop_rc=$?
           set -e
+          echo "Regression exit code: $rc"
+          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" "$RUNNER_TEMP/regression.log" || true
           echo "Server shutdown exit code: $stop_rc"
-          if [ "$stop_rc" -eq 0 ]; then
-            wait "$server_pid"
-          fi
-          count=$(awk '/AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/regression.log")
+          trap - EXIT
+          test "$rc" -eq 0
+          test "$stop_rc" -eq 0
+      - name: Sanitizer diagnostic accounting
+        if: always()
+        run: |
+          set -euo pipefail
           shopt -s nullglob
-          sanitizer_logs=("$RUNNER_TEMP"/asan.* "$RUNNER_TEMP"/ubsan.*)
-          echo "Separate sanitizer log files: ${#sanitizer_logs[@]}"
-          for f in "${sanitizer_logs[@]}"; do
-            n=$(awk '/AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$f")
+          logs=("$RUNNER_TEMP"/asan.*)
+          count=0
+          for f in "${logs[@]}"; do
+            n=$(awk '/AddressSanitizer|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$f")
             count=$((count+n))
           done
-          echo "Sanitizer diagnostic count: $count"
-          echo "Server lifecycle diagnostic counts:"
-          for pattern in "terminated by signal" "segmentation fault" "PANIC:" "FATAL:" "database system is ready" "database system is shut down"; do
-            printf '%s: ' "$pattern"
-            grep -Eic "$pattern" "$RUNNER_TEMP/server.log" || true
+          for f in "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/regression.log"; do
+            if [ -f "$f" ]; then
+              n=$(awk '/AddressSanitizer|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$f")
+              count=$((count+n))
+            fi
           done
-          trap - EXIT
-          test "$sql_rc" -eq 0
-          test "$stage_rc" -eq 0
-          test "$rc" -eq 0
+          echo "ASan diagnostics: $count"
+          echo "ASan report files: ${#logs[@]}"
           test "$count" -eq 0
-          test "$stop_rc" -eq 0
+          test "${#logs[@]}" -eq 0
       - name: Scope
         if: always()
-        run: echo "Matched baseline and combined PG16 tests use the same core/topology configuration and stock PostgreSQL executable. No new workload is introduced. PG18 UBSan and Valgrind passed separately."
+        run: echo "Both variants run the existing upstream suite with matching ASan-instrumented PostgreSQL and PostGIS, no LD_PRELOAD. LLVM JIT, raster and protobuf are excluded from this ASan build; PG18 UBSan and full native regression passed separately. No new test workload."
