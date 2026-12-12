@@ -115,20 +115,30 @@ jobs:
           mkdir -p "$PGHOST"
           initdb -D "$PGDATA" -A trust --no-locale -E UTF8 > "$RUNNER_TEMP/initdb.log"
           LD_PRELOAD="$runtime" pg_ctl -D "$PGDATA" -l "$RUNNER_TEMP/server.log" -o "-F -k $PGHOST -p $PGPORT -c listen_addresses=" -w start
-          trap 'pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true' EXIT
+          trap 'pg_ctl -D "$PGDATA" -m fast -t 10 stop >/dev/null 2>&1 || true' EXIT
           psql -XAt -d postgres -c "show server_version"
           set +e
           make check RUNTESTFLAGS=--verbose > "$RUNNER_TEMP/regression.log" 2>&1
           rc=$?
           set -e
-          pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null
-          trap - EXIT
+          echo "Regression exit code: $rc"
           grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" "$RUNNER_TEMP/regression.log" || true
+          echo "Regression infrastructure diagnostic counts:"
+          for pattern in "Permission denied" "could not access file" "No such file or directory" "connection refused" "server closed the connection" "undefined symbol" "make:.*Error"; do
+            printf '%s: ' "$pattern"
+            grep -Eic "$pattern" "$RUNNER_TEMP/regression.log" || true
+          done
+          set +e
+          pg_ctl -D "$PGDATA" -m fast -t 30 -w stop >/dev/null 2>&1
+          stop_rc=$?
+          set -e
+          echo "Server shutdown exit code: $stop_rc"
           count=$(awk '/AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/regression.log")
           echo "Sanitizer diagnostic count: $count"
-          echo "Regression exit code: $rc"
+          trap - EXIT
           test "$rc" -eq 0
           test "$count" -eq 0
+          test "$stop_rc" -eq 0
       - name: Prepare pinned PG18 image
         if: matrix.mode == 'container-pg18-ubsan'
         run: |
