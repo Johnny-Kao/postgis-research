@@ -7,7 +7,7 @@ permissions:
   contents: read
 env:
   BASE: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
-  STAGING: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+  STAGING: f5d6620275459f8ada1143d2f5407ac03c96159f
 jobs:
   asan:
     name: T3 / PG16 source-built ASan
@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Johnny-Kao/postgis
-          ref: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+          ref: f5d6620275459f8ada1143d2f5407ac03c96159f
           fetch-depth: 4
           persist-credentials: false
       - name: Exact Staging HEAD
@@ -117,7 +117,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Johnny-Kao/postgis
-          ref: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+          ref: f5d6620275459f8ada1143d2f5407ac03c96159f
           fetch-depth: 4
           persist-credentials: false
       - name: Exact Staging HEAD
@@ -148,7 +148,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Johnny-Kao/postgis
-          ref: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+          ref: f5d6620275459f8ada1143d2f5407ac03c96159f
           fetch-depth: 4
           persist-credentials: false
       - name: Exact Staging HEAD
@@ -192,7 +192,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Johnny-Kao/postgis
-          ref: 8d124ad0954aff3a1fa7ef394760e7b71523ba4e
+          ref: f5d6620275459f8ada1143d2f5407ac03c96159f
           fetch-depth: 0
           persist-credentials: false
       - name: Audit commit provenance and allowlist
@@ -200,7 +200,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$STAGING"
           git merge-base --is-ancestor "$BASE" "$STAGING"
-          test "$(git rev-list --count "$BASE..$STAGING")" -eq 2
+          test "$(git rev-list --count "$BASE..$STAGING")" -eq 3
           git diff --check "$BASE..$STAGING"
           git diff --stat "$BASE..$STAGING"
           git log --format='%h %an | %s' "$BASE..$STAGING"
@@ -209,7 +209,7 @@ jobs:
           def git(*args):
               return subprocess.check_output(["git", *args], text=True)
           base, head = os.environ["BASE"], os.environ["STAGING"]
-          expected = {"liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
+          expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
           assert set(git("diff", "--name-only", base, head).splitlines()) == expected
           assert set(git("log", "--format=%an", base+".."+head).splitlines()) == {"Johnny Kao"}
           assert not any("co-authored-by:" in line.lower() for line in git("log", "--format=%B", base+".."+head).splitlines())
@@ -232,4 +232,4 @@ jobs:
         run: python3 -B utils/docs/check_contributor_credits.py --repo .
       - name: Submission scope
         if: always()
-        run: echo "NEWS and new contributor credit are tracked separately pending an actual tracker ID and metadata completion. Other platforms and dependency combinations remain upstream CI-only."
+        run: echo "Contributor credit is included. NEWS is pending an actual tracker ID; no placeholder. Other platforms and dependency combinations remain upstream CI-only."
