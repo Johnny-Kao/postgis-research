@@ -1,0 +1,86 @@
+name: TEKSI 1287 PostGIS NaN differential
+on:
+  push:
+    branches: ['research/teksi-1287-nan-differential']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  differential:
+    name: ${{ matrix.source.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        source:
+          - {name: baseline, sha: 7aa2e81ddaae7be0ee2ed67dc3fb50805aaaa3ce}
+          - {name: merged, sha: 3f92ee186d51aff16ad17bb459d3b11a9fb992b9}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y acl build-essential autoconf automake libtool pkg-config postgresql-16 postgresql-server-dev-16 clang-19 llvm-19 libgeos-dev libproj-dev libxml2-dev libjson-c-dev libprotobuf-c-dev protobuf-c-compiler libpcre2-dev gettext xsltproc docbook-xsl
+      - name: Build exact PostGIS revision
+        env:
+          SOURCE: ${{ matrix.source.sha }}
+        run: |
+          mkdir -p results
+          git init upstream
+          git -C upstream remote add origin https://github.com/postgis/postgis.git
+          git -C upstream fetch --depth=1 origin "$SOURCE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$SOURCE"
+          git -C upstream rev-parse HEAD > results/source-sha.txt
+          (
+            cd upstream
+            ./autogen.sh
+            ./configure --with-pgconfig=/usr/lib/postgresql/16/bin/pg_config --without-raster --without-topology --without-sfcgal --without-address-standardizer
+            make -j1
+            sudo make install
+          ) > results/build.log 2>&1 || { tail -100 results/build.log; exit 1; }
+          sudo pg_ctlcluster 16 main start || sudo pg_ctlcluster 16 main status
+          sudo -u postgres createuser -s "$USER"
+          createdb teksi_probe
+      - name: Extract pinned TEKSI triggers
+        run: |
+          git init teksi
+          git -C teksi remote add origin https://github.com/teksi/wastewater.git
+          git -C teksi fetch --depth=1 origin f697a8f6411b344480948305c103abd33662e467
+          git -C teksi show FETCH_HEAD:datamodel/app/view/vw_tww_wastewater_node.py > results/teksi-main.py
+          git -C teksi fetch --depth=1 origin refs/pull/1287/head
+          test "$(git -C teksi rev-parse FETCH_HEAD)" = ac7479717ead2be0a053e805572186461e3de570
+          git -C teksi show FETCH_HEAD:datamodel/app/view/vw_tww_wastewater_node.py > results/teksi-pr.py
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in ("main", "pr"):
+              source = Path(f"results/teksi-{name}.py").read_text()
+              template = source.split('update_trigger_sql = """', 1)[1].split('""".format(', 1)[0]
+              assert "ST_TRANSLATE" in template and "ST_Equals" in template
+              assert ("ws_detail_geom_null" in template) == (name == "pr")
+              sql = template.format(
+                  srid=2056,
+                  update_wn="UPDATE tww_od.wastewater_node SET situation3d_geometry = NEW.situation3d_geometry WHERE obj_id = NEW.obj_id;",
+                  update_ne="", update_extra="")
+              Path(f"results/teksi-{name}-trigger.sql").write_text(sql)
+          PY
+      - name: Run differential probes
+        shell: bash
+        run: |
+          set -o pipefail
+          psql -X -d teksi_probe -f tests/teksi_1287_nan_differential.sql 2>&1 | tee results/probe.log
+          test "$(wc -l < results/observations.tsv)" -eq 24
+          {
+            echo '### ${{ matrix.source.name }}'
+            echo ' ```'
+            cat results/observations.tsv
+            echo ' ```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: teksi-${{ matrix.source.name }}
+          path: results/
+          if-no-files-found: warn
