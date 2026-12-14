@@ -1,93 +1,14 @@
-name: PostGIS exact staging T3
+name: PostGIS #6170 history-only QC
 on:
   push:
-    branches: ['validation/staging-nan-xy-affine']
+    branches: ['validation/staging-nan-xy-affine-history-qc']
   workflow_dispatch:
 permissions:
   contents: read
 env:
   BASE: 7aa2e81ddaae7be0ee2ed67dc3fb50805aaaa3ce
-  STAGING: 6da4db669f2729b5df3a2c5168756a52692363ce
+  STAGING: 3f92ee186d51aff16ad17bb459d3b11a9fb992b9
 jobs:
-  paired:
-    name: PG16 / exact-head RED GREEN and paired timing
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install dependencies
-        run: |
-          sudo apt-get -o Acquire::Retries=3 update -q
-          sudo apt-get -o Acquire::Retries=3 install -y acl build-essential autoconf automake libtool pkg-config postgresql-16 postgresql-server-dev-16 clang-19 llvm-19 libgeos-dev libproj-dev libxml2-dev libjson-c-dev libprotobuf-c-dev protobuf-c-compiler libpcre2-dev gettext xsltproc docbook-xsl
-      - name: Run exact staging validation
-        run: bash research/staging_gc.sh "$BASE" "$STAGING"
-      - name: Preserve results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: exact-staging-paired
-          path: |
-            results/*.log
-            results/*.txt
-            results/*.patch
-            results/*.psv
-            results/red-regress/
-            results/green-regress/
-          if-no-files-found: warn
-  native:
-    name: PG18 / ${{ matrix.variant.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        variant:
-          - {name: baseline, sha: 7aa2e81ddaae7be0ee2ed67dc3fb50805aaaa3ce}
-          - {name: staging, sha: 6da4db669f2729b5df3a2c5168756a52692363ce}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: Johnny-Kao/postgis
-          ref: ${{ matrix.variant.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify checkout and build against original immutable image
-        env:
-          EXPECTED: ${{ matrix.variant.sha }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$EXPECTED"
-          image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
-          docker pull "$image"
-          docker image inspect "$image" --format '{{index .RepoDigests 0}}'
-          printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
-          docker build --pull=false -t postgis-native-diff .
-      - name: Original native test and explicitly separate continuation
-        run: |
-          set -euo pipefail
-          docker run --rm --name postgis-native-diff -e RUNTESTFLAGS=-v postgis-native-diff bash -c '
-            set +e
-            set -o pipefail
-            bash ci/github/run_tests.sh 2>&1 | tee /tmp/original-native.log
-            native_status=${PIPESTATUS[0]}
-            printf "\nORIGINAL_NATIVE_EXIT=%s\n" "$native_status"
-            if test "$native_status" -eq 0; then exit 0; fi
-            grep -q "Run Summary:" /tmp/original-native.log || exit "$native_status"
-            grep -Eq "ERROR SUMMARY: [1-9][0-9]* errors" /tmp/original-native.log || exit "$native_status"
-            printf "\n=== Separate continuation: native tests without Valgrind; original failure remains recorded ===\n"
-            env -u CUNIT_WITH_VALGRIND -u CUNIT_VALGRIND_FLAGS make check RUNTESTFLAGS=--verbose
-            continuation_status=$?
-            printf "\nCONTINUATION_EXIT=%s\n" "$continuation_status"
-            exit "$native_status"
-          ' 2>&1 | tee native-diff.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-diff-${{ matrix.variant.name }}
-          path: native-diff.log
-          if-no-files-found: warn
   qc:
     name: Exact-head source, style, NEWS and credits
     runs-on: ubuntu-24.04
@@ -104,7 +25,13 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$STAGING"
           git merge-base --is-ancestor "$BASE" "$STAGING"
-          test "$(git rev-list --count "$BASE..$STAGING")" -eq 5
+          test "$(git rev-list --count "$BASE..$STAGING")" -eq 2
+          test -z "$(git rev-list --merges "$BASE..$STAGING")"
+          test "$(git rev-parse "$STAGING^{tree}")" = 5ab36e71fd1ea60e9c50c1079473737ca1b92089
+          echo "Identical tree to T3 validated head 6da4db669f2729b5df3a2c5168756a52692363ce"
+          git log --format='%an <%ae>|%cn <%ce>' "$BASE..$STAGING" | python3 -c 'import sys; lines=sys.stdin.read().splitlines(); expected="Johnny Kao <19386515+Johnny-Kao@users.noreply.github.com>"; assert lines == [expected+"|"+expected]*2'
+          test "$(git diff-tree --no-commit-id --name-only -r "$STAGING^" | sort | tr '\n' ' ')" = "NEWS doc/credits.xml liblwgeom/ptarray.c "
+          test "$(git diff-tree --no-commit-id --name-only -r "$STAGING" | sort | tr '\n' ' ')" = "regress/core/affine.sql regress/core/affine_expected "
           git diff --check "$BASE..$STAGING"
           git diff --stat "$BASE..$STAGING"
           git log --format='%h %an | %s' "$BASE..$STAGING"
