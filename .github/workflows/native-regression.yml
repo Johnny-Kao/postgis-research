@@ -1,13 +1,14 @@
-name: PostGIS topology exact staging T3 and QC
+name: PostGIS topology current-master validation
 on:
   push:
-    branches: ['research/topology-memory-ownership']
+    branches: ['validation/topology-current-master']
   workflow_dispatch:
 permissions:
   contents: read
 env:
-  BASE: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
-  STAGING: f5d6620275459f8ada1143d2f5407ac03c96159f
+  BASE: 7aa2e81ddaae7be0ee2ed67dc3fb50805aaaa3ce
+  ORIGINAL_BASE: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
+  FROZEN: f5d6620275459f8ada1143d2f5407ac03c96159f
 jobs:
   asan:
     name: T3 / PG16 source-built ASan
@@ -18,12 +19,28 @@ jobs:
         with:
           repository: Johnny-Kao/postgis
           ref: f5d6620275459f8ada1143d2f5407ac03c96159f
-          fetch-depth: 4
+          fetch-depth: 0
           persist-credentials: false
-      - name: Exact Staging HEAD
+      - name: Reconstruct frozen candidate on current master
         run: |
-          test "$(git rev-parse HEAD)" = "$STAGING"
-          git diff --check "$BASE..$STAGING"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FROZEN"
+          git diff --binary "$ORIGINAL_BASE" "$FROZEN" > "$RUNNER_TEMP/topology.patch"
+          git fetch --no-tags https://github.com/postgis/postgis.git "$BASE"
+          git checkout --detach "$BASE"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git apply --index --3way "$RUNNER_TEMP/topology.patch"
+          git diff --cached --check
+          test -z "$(git diff --name-only)"
+          python3 - <<'PY'
+          import subprocess
+          expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
+          actual = set(subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines())
+          assert actual == expected, actual
+          PY
+          git diff --cached --stat
+          git write-tree | tee "$RUNNER_TEMP/candidate-tree.txt"
+          git diff --cached --binary > "$RUNNER_TEMP/candidate.patch"
       - name: Install compiler and build dependencies
         run: |
           set -euo pipefail
@@ -109,6 +126,15 @@ jobs:
           echo "ASan report files: ${#logs[@]}"
           test "$count" -eq 0
           test "${#logs[@]}" -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-master-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/candidate-tree.txt
+            ${{ runner.temp }}/candidate.patch
+            ${{ runner.temp }}/*.log
+          if-no-files-found: warn
   native:
     name: T3 / PG18 native and strict Valgrind
     runs-on: ubuntu-24.04
@@ -118,12 +144,28 @@ jobs:
         with:
           repository: Johnny-Kao/postgis
           ref: f5d6620275459f8ada1143d2f5407ac03c96159f
-          fetch-depth: 4
+          fetch-depth: 0
           persist-credentials: false
-      - name: Exact Staging HEAD
+      - name: Reconstruct frozen candidate on current master
         run: |
-          test "$(git rev-parse HEAD)" = "$STAGING"
-          git diff --check "$BASE..$STAGING"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FROZEN"
+          git diff --binary "$ORIGINAL_BASE" "$FROZEN" > "$RUNNER_TEMP/topology.patch"
+          git fetch --no-tags https://github.com/postgis/postgis.git "$BASE"
+          git checkout --detach "$BASE"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git apply --index --3way "$RUNNER_TEMP/topology.patch"
+          git diff --cached --check
+          test -z "$(git diff --name-only)"
+          python3 - <<'PY'
+          import subprocess
+          expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
+          actual = set(subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines())
+          assert actual == expected, actual
+          PY
+          git diff --cached --stat
+          git write-tree | tee "$RUNNER_TEMP/candidate-tree.txt"
+          git diff --cached --binary > "$RUNNER_TEMP/candidate.patch"
       - name: Pinned upstream environment and native suite
         run: |
           set -euo pipefail
@@ -139,7 +181,16 @@ jobs:
           echo "Native regression exit: $rc"
           test "$rc" -eq 0
           grep -q 'ERROR SUMMARY: 0 errors from 0 contexts' "$RUNNER_TEMP/native.log"
-          test "$(grep -c 'Run tests: 441' "$RUNNER_TEMP/native.log")" -ge 2
+          test "$(grep -c 'Run tests: 453' "$RUNNER_TEMP/native.log")" -ge 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-master-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/candidate-tree.txt
+            ${{ runner.temp }}/candidate.patch
+            ${{ runner.temp }}/*.log
+          if-no-files-found: warn
   ubsan:
     name: T3 / PG18 upstream UBSan
     runs-on: ubuntu-24.04
@@ -149,12 +200,28 @@ jobs:
         with:
           repository: Johnny-Kao/postgis
           ref: f5d6620275459f8ada1143d2f5407ac03c96159f
-          fetch-depth: 4
+          fetch-depth: 0
           persist-credentials: false
-      - name: Exact Staging HEAD
+      - name: Reconstruct frozen candidate on current master
         run: |
-          test "$(git rev-parse HEAD)" = "$STAGING"
-          git diff --check "$BASE..$STAGING"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FROZEN"
+          git diff --binary "$ORIGINAL_BASE" "$FROZEN" > "$RUNNER_TEMP/topology.patch"
+          git fetch --no-tags https://github.com/postgis/postgis.git "$BASE"
+          git checkout --detach "$BASE"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git apply --index --3way "$RUNNER_TEMP/topology.patch"
+          git diff --cached --check
+          test -z "$(git diff --name-only)"
+          python3 - <<'PY'
+          import subprocess
+          expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
+          actual = set(subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines())
+          assert actual == expected, actual
+          PY
+          git diff --cached --stat
+          git write-tree | tee "$RUNNER_TEMP/candidate-tree.txt"
+          git diff --cached --binary > "$RUNNER_TEMP/candidate.patch"
       - name: Pinned environment and upstream UBSan flags
         run: |
           set -euo pipefail
@@ -182,8 +249,17 @@ jobs:
           echo "Regression exit code: $rc"
           test "$rc" -eq 0
           test "$count" -eq 0
-          test "$(grep -c 'Run tests: 441' /tmp/regression.log)" -ge 2
+          test "$(grep -c 'Run tests: 453' /tmp/regression.log)" -ge 2
           SH
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-master-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/candidate-tree.txt
+            ${{ runner.temp }}/candidate.patch
+            ${{ runner.temp }}/*.log
+          if-no-files-found: warn
   qc:
     name: QC / exact source and upstream style
     runs-on: ubuntu-24.04
@@ -195,33 +271,33 @@ jobs:
           ref: f5d6620275459f8ada1143d2f5407ac03c96159f
           fetch-depth: 0
           persist-credentials: false
-      - name: Audit commit provenance and allowlist
+      - name: Reconstruct frozen candidate on current master
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$STAGING"
-          git merge-base --is-ancestor "$BASE" "$STAGING"
-          test "$(git rev-list --count "$BASE..$STAGING")" -eq 3
-          git diff --check "$BASE..$STAGING"
-          git diff --stat "$BASE..$STAGING"
-          git log --format='%h %an | %s' "$BASE..$STAGING"
+          test "$(git rev-parse HEAD)" = "$FROZEN"
+          git diff --binary "$ORIGINAL_BASE" "$FROZEN" > "$RUNNER_TEMP/topology.patch"
+          git fetch --no-tags https://github.com/postgis/postgis.git "$BASE"
+          git checkout --detach "$BASE"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git apply --index --3way "$RUNNER_TEMP/topology.patch"
+          git diff --cached --check
+          test -z "$(git diff --name-only)"
           python3 - <<'PY'
-          import subprocess, os
-          def git(*args):
-              return subprocess.check_output(["git", *args], text=True)
-          base, head = os.environ["BASE"], os.environ["STAGING"]
+          import subprocess
           expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
-          assert set(git("diff", "--name-only", base, head).splitlines()) == expected
-          assert set(git("log", "--format=%an", base+".."+head).splitlines()) == {"Johnny Kao"}
-          assert not any("co-authored-by:" in line.lower() for line in git("log", "--format=%B", base+".."+head).splitlines())
-          print("Allowlist, author identity, commit count and trailer audit: PASS")
+          actual = set(subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines())
+          assert actual == expected, actual
           PY
+          git diff --cached --stat
+          git write-tree | tee "$RUNNER_TEMP/candidate-tree.txt"
+          git diff --cached --binary > "$RUNNER_TEMP/candidate.patch"
       - name: Native changed-hunk formatter
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/format"
           "$RUNNER_TEMP/format/bin/pip" install clang-format==19.1.7
           export PATH="$RUNNER_TEMP/format/bin:$PATH"
-          git-clang-format --diff "$BASE" "$STAGING" -- liblwgeom/cunit/cu_topo.c liblwgeom/topo/lwgeom_topo.c liblwgeom/topo/lwgeom_topo_polygonizer.c | tee "$RUNNER_TEMP/format.log"
+          git-clang-format --diff "$BASE" -- liblwgeom/cunit/cu_topo.c liblwgeom/topo/lwgeom_topo.c liblwgeom/topo/lwgeom_topo_polygonizer.c | tee "$RUNNER_TEMP/format.log"
           if grep -q '^diff --git' "$RUNNER_TEMP/format.log"; then exit 1; fi
           git diff --exit-code
       - name: Native NEWS check
@@ -232,4 +308,48 @@ jobs:
         run: python3 -B utils/docs/check_contributor_credits.py --repo .
       - name: Submission scope
         if: always()
-        run: echo "Contributor credit is included. NEWS is pending an actual tracker ID; no placeholder. Other platforms and dependency combinations remain upstream CI-only."
+        run: echo "Pre-ticket validation only; candidate tree not published, NEWS and final commit provenance pending."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-master-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/candidate-tree.txt
+            ${{ runner.temp }}/candidate.patch
+            ${{ runner.temp }}/*.log
+          if-no-files-found: warn
+  baseline:
+    name: Current master / strict Valgrind baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: postgis/postgis
+          ref: 7aa2e81ddaae7be0ee2ed67dc3fb50805aaaa3ce
+          persist-credentials: false
+      - name: Original strict test (preserve expected baseline failure)
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE"
+          image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
+          docker pull "$image"
+          printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
+          docker build --pull=false -t postgis-baseline .
+          set +e
+          docker run --rm postgis-baseline bash ci/github/run_tests.sh > "$RUNNER_TEMP/baseline.log" 2>&1
+          rc=$?
+          set -e
+          grep -E 'ERROR SUMMARY:|definitely lost:|indirectly lost:|Run Summary:|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]' "$RUNNER_TEMP/baseline.log" || true
+          echo "Original strict baseline exit: $rc (expected nonzero)"
+          test "$rc" -ne 0
+          grep -q 'ERROR SUMMARY: 41 errors from 41 contexts' "$RUNNER_TEMP/baseline.log"
+          grep -q 'definitely lost: 60,008 bytes' "$RUNNER_TEMP/baseline.log"
+          grep -q 'indirectly lost: 131,528 bytes' "$RUNNER_TEMP/baseline.log"
+          echo "Expected current-master baseline failure reproduced; original exit remains recorded."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-master-baseline
+          path: ${{ runner.temp }}/baseline.log
+          if-no-files-found: warn
