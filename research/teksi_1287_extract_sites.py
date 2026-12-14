@@ -30,6 +30,7 @@ for name, expected_count in files.items():
     assert len(sites) == expected_count, (name,sites)
     for i in sites:
         old = " ".join(l.strip() for l in lines[i-1:i+3])
+        old = old.removeprefix("SET situation3d_geometry = ")
         assert old.startswith("ST_SetSRID( ST_MakePoint("), old
         old = old.replace("{{srid}}","2056").replace("{srid}","2056")
         m = re.search(r"ST_X\(ST_TRANSLATE\(ST_MakePoint\(ST_X\((.+?)\), ST_Y\(\1\)\), dx, dy", old)
