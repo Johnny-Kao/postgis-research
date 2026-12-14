@@ -77,6 +77,18 @@ jobs:
             cat results/observations.tsv
             echo ' ```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run every translation workaround from current TWW main
+        shell: bash
+        run: |
+          set -o pipefail
+          git -C teksi fetch --depth=1 origin 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          test "$(git -C teksi rev-parse FETCH_HEAD)" = 731ce6ae2caff045ac461725b0a9cfdf04b42535
+          for f in vw_tww_wastewater_node vw_tww_infiltration_installation vw_tww_wastewater_structure vw_tww_additional_ws; do
+            git -C teksi show "FETCH_HEAD:datamodel/app/view/$f.py" > "results/$f.py"
+          done
+          python3 research/teksi_1287_extract_sites.py
+          psql -X -d teksi_probe -f results/site-probes.sql 2>&1 | tee results/site-probes.log
+          test "$(wc -l < results/site-results.tsv)" -eq 157
       - name: Preserve evidence
         if: always()
         uses: actions/upload-artifact@v4
