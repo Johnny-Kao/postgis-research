@@ -1,355 +1,64 @@
-name: PostGIS topology current-master validation
+name: Verify upstream topology cleanup after merge
 on:
   push:
-    branches: ['validation/topology-current-master']
+    branches: ['validation/topology-upstream-merged']
   workflow_dispatch:
 permissions:
   contents: read
 env:
-  BASE: 7aa2e81ddaae7be0ee2ed67dc3fb50805aaaa3ce
-  ORIGINAL_BASE: c4ee0c023c8a721ac7c8b4c6b1e15097ab87a8ce
-  FROZEN: f5d6620275459f8ada1143d2f5407ac03c96159f
+  BASE: 46a9578a94356aa6a031fa60a07df18f52408dcf
 jobs:
-  asan:
-    name: T3 / PG16 source-built ASan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: Johnny-Kao/postgis
-          ref: f5d6620275459f8ada1143d2f5407ac03c96159f
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Reconstruct frozen candidate on current master
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$FROZEN"
-          git diff --binary "$ORIGINAL_BASE" "$FROZEN" > "$RUNNER_TEMP/topology.patch"
-          git fetch --no-tags https://github.com/postgis/postgis.git "$BASE"
-          git checkout --detach "$BASE"
-          test "$(git rev-parse HEAD)" = "$BASE"
-          git apply --index --3way "$RUNNER_TEMP/topology.patch"
-          git diff --cached --check
-          test -z "$(git diff --name-only)"
-          python3 - <<'PY'
-          import subprocess
-          expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
-          actual = set(subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines())
-          assert actual == expected, actual
-          PY
-          git diff --cached --stat
-          git write-tree | tee "$RUNNER_TEMP/candidate-tree.txt"
-          git diff --cached --binary > "$RUNNER_TEMP/candidate.patch"
-      - name: Install compiler and build dependencies
-        run: |
-          set -euo pipefail
-          test -f /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends clang-18 libclang-rt-18-dev build-essential autoconf automake libtool pkg-config bison flex libgeos-dev libproj-dev libxml2-dev libjson-c-dev libcunit1-dev libgmp-dev libicu-dev libreadline-dev zlib1g-dev libjson-perl
-      - name: Build pinned PostgreSQL 16.16 with matching ASan runtime
-        run: |
-          set -euo pipefail
-          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:log_path=$RUNNER_TEMP/asan"
-          flags="-g -O1 -fno-omit-frame-pointer -fsanitize=address"
-          git clone --depth 1 --branch REL_16_16 https://github.com/postgres/postgres.git "$RUNNER_TEMP/pg-src"
-          cd "$RUNNER_TEMP/pg-src"
-          test "$(git rev-parse HEAD)" = c0534eb02de050ac1035ad7b3ad7c3f02980f153
-          ./configure --prefix="$RUNNER_TEMP/pg-asan" --without-llvm CC=clang-18 CFLAGS="$flags" LDFLAGS="-fsanitize=address" > "$RUNNER_TEMP/pg-configure.log" 2>&1 || { tail -25 "$RUNNER_TEMP/pg-configure.log"; exit 1; }
-          make -j4 > "$RUNNER_TEMP/pg-build.log" 2>&1 || { tail -35 "$RUNNER_TEMP/pg-build.log"; exit 1; }
-          make install > "$RUNNER_TEMP/pg-install.log" 2>&1 || { tail -25 "$RUNNER_TEMP/pg-install.log"; exit 1; }
-          nm -D "$RUNNER_TEMP/pg-asan/bin/postgres" > "$RUNNER_TEMP/pg-symbols"
-          grep -q __asan_init "$RUNNER_TEMP/pg-symbols"
-          echo "PostgreSQL native ASan instrumentation: verified"
-          "$RUNNER_TEMP/pg-asan/bin/postgres" --version
-      - name: Build PostGIS using the same compiler and PGXS
-        run: |
-          set -euo pipefail
-          export PATH="$RUNNER_TEMP/pg-asan/bin:$PATH"
-          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:log_path=$RUNNER_TEMP/asan"
-          flags="-g -O1 -fno-omit-frame-pointer -fsanitize=address"
-          ./autogen.sh
-          ./configure CC=clang-18 CXX=clang++-18 --without-raster --without-protobuf --with-pgconfig="$RUNNER_TEMP/pg-asan/bin/pg_config" CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="-fsanitize=address" > "$RUNNER_TEMP/configure.log" 2>&1 || { tail -25 "$RUNNER_TEMP/configure.log"; exit 1; }
-          make -j4 > "$RUNNER_TEMP/build.log" 2>&1 || { tail -35 "$RUNNER_TEMP/build.log"; exit 1; }
-          for module in postgis/postgis-*.so topology/postgis_topology-*.so; do
-            test -f "$module"
-            nm -D "$module" > "$RUNNER_TEMP/module-symbols"
-            grep -q __asan_init "$RUNNER_TEMP/module-symbols"
-            echo "ASan instrumentation verified: $module"
-          done
-          make staged-install > "$RUNNER_TEMP/stage.log" 2>&1 || { echo "Staged install failed"; exit 1; }
-      - name: Run ordinary upstream regression with the instrumented server
-        run: |
-          set -euo pipefail
-          export PATH="$RUNNER_TEMP/pg-asan/bin:$PATH"
-          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:log_path=$RUNNER_TEMP/asan"
-          export PGDATA="$RUNNER_TEMP/pgdata"
-          export PGHOST="$RUNNER_TEMP/pgsocket"
-          export PGPORT=55432
-          export PGUSER="$(id -un)"
-          mkdir -p "$PGHOST"
-          initdb -D "$PGDATA" -A trust --no-locale -E UTF8 > "$RUNNER_TEMP/initdb.log"
-          pg_ctl -D "$PGDATA" -l "$RUNNER_TEMP/server.log" -o "-F -k $PGHOST -p $PGPORT -c listen_addresses=" -w start
-          trap 'pg_ctl -D "$PGDATA" -m fast -t 10 stop >/dev/null 2>&1 || true' EXIT
-          psql -XAt -v ON_ERROR_STOP=1 -d postgres -c "SELECT 1"
-          echo "Instrumented PostgreSQL ordinary SQL: PASS"
-          set +e
-          make check RUNTESTFLAGS=--verbose > "$RUNNER_TEMP/regression.log" 2>&1
-          rc=$?
-          pg_ctl -D "$PGDATA" -m fast -t 30 -w stop >/dev/null 2>&1
-          stop_rc=$?
-          set -e
-          echo "Regression exit code: $rc"
-          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" "$RUNNER_TEMP/regression.log" || true
-          echo "Server shutdown exit code: $stop_rc"
-          trap - EXIT
-          test "$rc" -eq 0
-          test "$stop_rc" -eq 0
-      - name: Sanitizer diagnostic accounting
-        if: always()
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          logs=("$RUNNER_TEMP"/asan.*)
-          count=0
-          for f in "${logs[@]}"; do
-            n=$(awk '/AddressSanitizer|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$f")
-            count=$((count+n))
-          done
-          for f in "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/regression.log"; do
-            if [ -f "$f" ]; then
-              n=$(awk '/AddressSanitizer|LeakSanitizer|DEADLYSIGNAL/{n++} END{print n+0}' "$f")
-              count=$((count+n))
-            fi
-          done
-          echo "ASan diagnostics: $count"
-          echo "ASan report files: ${#logs[@]}"
-          test "$count" -eq 0
-          test "${#logs[@]}" -eq 0
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: current-master-${{ github.job }}
-          path: |
-            ${{ runner.temp }}/candidate-tree.txt
-            ${{ runner.temp }}/candidate.patch
-            ${{ runner.temp }}/*.log
-          if-no-files-found: warn
   native:
-    name: T3 / PG18 native and strict Valgrind
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: Johnny-Kao/postgis
-          ref: f5d6620275459f8ada1143d2f5407ac03c96159f
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Reconstruct frozen candidate on current master
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$FROZEN"
-          git diff --binary "$ORIGINAL_BASE" "$FROZEN" > "$RUNNER_TEMP/topology.patch"
-          git fetch --no-tags https://github.com/postgis/postgis.git "$BASE"
-          git checkout --detach "$BASE"
-          test "$(git rev-parse HEAD)" = "$BASE"
-          git apply --index --3way "$RUNNER_TEMP/topology.patch"
-          git diff --cached --check
-          test -z "$(git diff --name-only)"
-          python3 - <<'PY'
-          import subprocess
-          expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
-          actual = set(subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines())
-          assert actual == expected, actual
-          PY
-          git diff --cached --stat
-          git write-tree | tee "$RUNNER_TEMP/candidate-tree.txt"
-          git diff --cached --binary > "$RUNNER_TEMP/candidate.patch"
-      - name: Pinned upstream environment and native suite
-        run: |
-          set -euo pipefail
-          image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
-          docker pull "$image"
-          printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
-          docker build --pull=false -t postgis-staging .
-          set +e
-          docker run --rm postgis-staging bash ci/github/run_tests.sh > "$RUNNER_TEMP/native.log" 2>&1
-          rc=$?
-          set -e
-          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]|ERROR SUMMARY:" "$RUNNER_TEMP/native.log" || true
-          echo "Native regression exit: $rc"
-          test "$rc" -eq 0
-          grep -q 'ERROR SUMMARY: 0 errors from 0 contexts' "$RUNNER_TEMP/native.log"
-          test "$(grep -c 'Run tests: 453' "$RUNNER_TEMP/native.log")" -ge 2
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: current-master-${{ github.job }}
-          path: |
-            ${{ runner.temp }}/candidate-tree.txt
-            ${{ runner.temp }}/candidate.patch
-            ${{ runner.temp }}/*.log
-          if-no-files-found: warn
-  ubsan:
-    name: T3 / PG18 upstream UBSan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: Johnny-Kao/postgis
-          ref: f5d6620275459f8ada1143d2f5407ac03c96159f
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Reconstruct frozen candidate on current master
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$FROZEN"
-          git diff --binary "$ORIGINAL_BASE" "$FROZEN" > "$RUNNER_TEMP/topology.patch"
-          git fetch --no-tags https://github.com/postgis/postgis.git "$BASE"
-          git checkout --detach "$BASE"
-          test "$(git rev-parse HEAD)" = "$BASE"
-          git apply --index --3way "$RUNNER_TEMP/topology.patch"
-          git diff --cached --check
-          test -z "$(git diff --name-only)"
-          python3 - <<'PY'
-          import subprocess
-          expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
-          actual = set(subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines())
-          assert actual == expected, actual
-          PY
-          git diff --cached --stat
-          git write-tree | tee "$RUNNER_TEMP/candidate-tree.txt"
-          git diff --cached --binary > "$RUNNER_TEMP/candidate.patch"
-      - name: Pinned environment and upstream UBSan flags
-        run: |
-          set -euo pipefail
-          image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
-          docker pull "$image"
-          printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
-          docker build --pull=false -t postgis-staging .
-          docker run --rm -i postgis-staging bash -s <<'SH'
-          set -euo pipefail
-          flags="-g3 -O0 -mtune=generic -fno-omit-frame-pointer -fsanitize=undefined -fsanitize-undefined-trap-on-error -fno-sanitize-recover"
-          ./autogen.sh
-          ./configure CC=clang CXX=clang++ CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="-Wl,-Bsymbolic-functions -Wl,-z,relro" >/tmp/configure.log 2>&1 || { tail -25 /tmp/configure.log; exit 1; }
-          make -j2 >/tmp/build.log 2>&1 || { echo "Build failed"; exit 1; }
-          /usr/local/pgsql/bin/pg_ctl -c -l /tmp/server.log -o "-F" start
-          trap '/usr/local/pgsql/bin/pg_ctl -m fast stop >/dev/null 2>&1 || true' EXIT
-          set +e
-          make check RUNTESTFLAGS=--verbose >/tmp/regression.log 2>&1
-          rc=$?
-          set -e
-          /usr/local/pgsql/bin/pg_ctl -m fast stop >/dev/null
-          trap - EXIT
-          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]" /tmp/regression.log || true
-          count=$(awk '/runtime error:|UndefinedBehaviorSanitizer|terminated by signal|Illegal instruction/{n++} END{print n+0}' /tmp/server.log /tmp/regression.log)
-          echo "UBSan diagnostic count: $count"
-          echo "Regression exit code: $rc"
-          test "$rc" -eq 0
-          test "$count" -eq 0
-          test "$(grep -c 'Run tests: 453' /tmp/regression.log)" -ge 2
-          SH
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: current-master-${{ github.job }}
-          path: |
-            ${{ runner.temp }}/candidate-tree.txt
-            ${{ runner.temp }}/candidate.patch
-            ${{ runner.temp }}/*.log
-          if-no-files-found: warn
-  qc:
-    name: QC / exact source and upstream style
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: Johnny-Kao/postgis
-          ref: f5d6620275459f8ada1143d2f5407ac03c96159f
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Reconstruct frozen candidate on current master
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$FROZEN"
-          git diff --binary "$ORIGINAL_BASE" "$FROZEN" > "$RUNNER_TEMP/topology.patch"
-          git fetch --no-tags https://github.com/postgis/postgis.git "$BASE"
-          git checkout --detach "$BASE"
-          test "$(git rev-parse HEAD)" = "$BASE"
-          git apply --index --3way "$RUNNER_TEMP/topology.patch"
-          git diff --cached --check
-          test -z "$(git diff --name-only)"
-          python3 - <<'PY'
-          import subprocess
-          expected = {"doc/credits.xml", "liblwgeom/cunit/cu_topo.c", "liblwgeom/topo/lwgeom_topo.c", "liblwgeom/topo/lwgeom_topo_polygonizer.c"}
-          actual = set(subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines())
-          assert actual == expected, actual
-          PY
-          git diff --cached --stat
-          git write-tree | tee "$RUNNER_TEMP/candidate-tree.txt"
-          git diff --cached --binary > "$RUNNER_TEMP/candidate.patch"
-      - name: Native changed-hunk formatter
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/format"
-          "$RUNNER_TEMP/format/bin/pip" install clang-format==19.1.7
-          export PATH="$RUNNER_TEMP/format/bin:$PATH"
-          git-clang-format --diff "$BASE" -- liblwgeom/cunit/cu_topo.c liblwgeom/topo/lwgeom_topo.c liblwgeom/topo/lwgeom_topo_polygonizer.c | tee "$RUNNER_TEMP/format.log"
-          if grep -q '^diff --git' "$RUNNER_TEMP/format.log"; then exit 1; fi
-          git diff --exit-code
-      - name: Native NEWS check
-        if: always()
-        run: sh utils/docs/check_news.sh --base-ref="$BASE" .
-      - name: Native contributor credits check
-        if: always()
-        run: python3 -B utils/docs/check_contributor_credits.py --repo .
-      - name: Submission scope
-        if: always()
-        run: echo "Pre-ticket validation only; candidate tree not published, NEWS and final commit provenance pending."
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: current-master-${{ github.job }}
-          path: |
-            ${{ runner.temp }}/candidate-tree.txt
-            ${{ runner.temp }}/candidate.patch
-            ${{ runner.temp }}/*.log
-          if-no-files-found: warn
-  baseline:
-    name: Current master / strict Valgrind baseline
+    name: Unmodified merged upstream / PG18 native and strict Valgrind
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           repository: postgis/postgis
-          ref: 7aa2e81ddaae7be0ee2ed67dc3fb50805aaaa3ce
+          ref: 46a9578a94356aa6a031fa60a07df18f52408dcf
+          fetch-depth: 0
           persist-credentials: false
-      - name: Original strict test (preserve expected baseline failure)
+      - name: Verify unmodified upstream revision
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$BASE"
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor 630e02935545b5d444e454bcd04e992fd2b9e2d5 HEAD
+          git merge-base --is-ancestor 3f92ee186d51aff16ad17bb459d3b11a9fb992b9 HEAD
+          git rev-parse HEAD^{tree}
+      - name: Pinned upstream environment and native suite
+        run: |
+          set -euo pipefail
           image=postgis/postgis-build-env@sha256:7c4ef05b6803b3220063264f7ca558fd1084b12e19592907cef6a8c747d4c8ec
           docker pull "$image"
           printf 'FROM %s\nADD --chown=postgres:postgres . /src/postgis\n' "$image" > Dockerfile
-          docker build --pull=false -t postgis-baseline .
+          docker build --pull=false -t postgis-upstream .
           set +e
-          docker run --rm postgis-baseline bash ci/github/run_tests.sh > "$RUNNER_TEMP/baseline.log" 2>&1
+          docker run --rm postgis-upstream bash ci/github/run_tests.sh > "$RUNNER_TEMP/native.log" 2>&1
           rc=$?
           set -e
-          grep -E 'ERROR SUMMARY:|definitely lost:|indirectly lost:|Run Summary:|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]' "$RUNNER_TEMP/baseline.log" || true
-          echo "Original strict baseline exit: $rc (expected nonzero)"
-          test "$rc" -ne 0
-          grep -q 'ERROR SUMMARY: 41 errors from 41 contexts' "$RUNNER_TEMP/baseline.log"
-          grep -q 'definitely lost: 60,008 bytes' "$RUNNER_TEMP/baseline.log"
-          grep -q 'indirectly lost: 131,528 bytes' "$RUNNER_TEMP/baseline.log"
-          echo "Expected current-master baseline failure reproduced; original exit remains recorded."
+          grep -E "Run tests: [0-9]+|Failed: [0-9]+|tests[[:space:]]+[0-9]|asserts[[:space:]]+[0-9]|ERROR SUMMARY:" "$RUNNER_TEMP/native.log" || true
+          echo "Native regression exit: $rc"
+          test "$rc" -eq 0
+          grep -q 'ERROR SUMMARY: 0 errors from 0 contexts' "$RUNNER_TEMP/native.log"
+          test "$(grep -cE '^Run tests: [1-9][0-9]*' "$RUNNER_TEMP/native.log")" -ge 2
+          test "$(grep -cE '^Failed: 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: current-master-baseline
-          path: ${{ runner.temp }}/baseline.log
+          name: merged-upstream-native
+          path: |
+            ${{ runner.temp }}/*.log
+          if-no-files-found: warn
+ "$RUNNER_TEMP/native.log")" -ge 2
+          if grep -Eq '^Failed: [1-9][0-9]*' "$RUNNER_TEMP/native.log"; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-master-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/candidate-tree.txt
+            ${{ runner.temp }}/candidate.patch
+            ${{ runner.temp }}/*.log
           if-no-files-found: warn
