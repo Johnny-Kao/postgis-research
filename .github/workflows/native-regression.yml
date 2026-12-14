@@ -43,22 +43,11 @@ jobs:
           test "$rc" -eq 0
           grep -q 'ERROR SUMMARY: 0 errors from 0 contexts' "$RUNNER_TEMP/native.log"
           test "$(grep -cE '^Run tests: [1-9][0-9]*' "$RUNNER_TEMP/native.log")" -ge 2
-          test "$(grep -cE '^Failed: 0
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: merged-upstream-native
-          path: |
-            ${{ runner.temp }}/*.log
-          if-no-files-found: warn
- "$RUNNER_TEMP/native.log")" -ge 2
+          test "$(grep -cE '^Failed: 0$' "$RUNNER_TEMP/native.log")" -ge 2
           if grep -Eq '^Failed: [1-9][0-9]*' "$RUNNER_TEMP/native.log"; then exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: current-master-${{ github.job }}
-          path: |
-            ${{ runner.temp }}/candidate-tree.txt
-            ${{ runner.temp }}/candidate.patch
-            ${{ runner.temp }}/*.log
+          name: merged-upstream-native
+          path: ${{ runner.temp }}/*.log
           if-no-files-found: warn
